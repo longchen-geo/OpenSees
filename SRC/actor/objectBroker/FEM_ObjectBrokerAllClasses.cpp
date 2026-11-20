@@ -301,6 +301,7 @@
 #include "UANDESmaterials/SAniSandMS3D.h"
 #include "UANDESmaterials/SAniSandMSPlaneStrain.h"
 #include "UWmaterials/PM4Sand.h"
+#include "UWmaterials/PM4Sand3D.h"
 #include "UWmaterials/PM4Silt.h"
 #include "J2CyclicBoundingSurface.h"
 #include "J2CyclicBoundingSurface3D.h"
@@ -2421,6 +2422,9 @@ FEM_ObjectBrokerAllClasses::getNewNDMaterial(int classTag)
 
   case ND_TAG_PM4Sand:
     return new PM4Sand();
+
+  case ND_TAG_PM4Sand3D:
+    return new PM4Sand3D();
 
   case ND_TAG_PM4Silt:
 	return new PM4Silt();

@@ -533,6 +533,8 @@
 #define ND_TAG_J2CyclicBoundingSurfacePlaneStrain 14025
 // LinearElasticGGmax material - P. Arduino
 #define ND_TAG_LinearElasticGGmax             14026
+// PM4Sand3D material - L.Chen
+#define ND_TAG_PM4Sand3D                      14027
 // MultiaxialCyclicPlasticity, add by Gang Wang
 #define ND_TAG_MultiaxialCyclicPlasticity             10031
 #define ND_TAG_MultiaxialCyclicPlasticity3D           10032

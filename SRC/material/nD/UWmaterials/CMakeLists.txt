@@ -25,6 +25,7 @@ target_sources(OPS_Material
       ManzariDafaliasPlaneStrainRO.cpp
       ManzariDafaliasRO.cpp
       PM4Sand.cpp
+      PM4Sand3D.cpp
       PM4Silt.cpp
       LinearElasticGGmax.cpp
     PUBLIC
@@ -47,6 +48,7 @@ target_sources(OPS_Material
       ManzariDafaliasPlaneStrainRO.h
       ManzariDafaliasRO.h
       PM4Sand.h
+      PM4Sand3D.h
       PM4Silt.h
       LinearElasticGGmax.h
 )
