@@ -443,12 +443,46 @@ PM4Sand::commitState(void)
 	mCe = GetStiffness(mK, mG);
 	mCep = GetElastoPlasticTangent(mSigma_n, mCe, R, n, mKp);
 	mCep_Consistent = mCe;
+	saveCommittedAux();
 	return 0;
+}
+
+// The trial integration updates the elastic moduli and stiffness, the plastic modulus, Mb/Md/Mcur and
+// the pzp/zxp history in place. Keep committed copies and restore them before every trial, so that
+// repeated setTrialStrain calls within one step (Newton iterations) give the same result as one call.
+void PM4Sand::saveCommittedAux(void)
+{
+	mCe_n = mCe;
+	mCep_n = mCep;
+	mK_n = mK; mG_n = mG; mKp_n = mKp;
+	mpzp_n = mpzp; mzxp_n = mzxp; m_pzpFlag_n = m_pzpFlag;
+	mMb_n = mMb; mMd_n = mMd; mMcur_n = mMcur;
+}
+
+void PM4Sand::restoreCommittedAux(void)
+{
+	mCe = mCe_n;
+	mCep = mCep_n;
+	mK = mK_n; mG = mG_n; mKp = mKp_n;
+	mpzp = mpzp_n; mzxp = mzxp_n; m_pzpFlag = m_pzpFlag_n;
+	mMb = mMb_n; mMd = mMd_n; mMcur = mMcur_n;
 }
 
 int PM4Sand::revertToLastCommit(void)
 {
-	// need to be added
+	mEpsilon = mEpsilon_n;
+	mEpsilonE = mEpsilonE_n;
+	mSigma = mSigma_n;
+	mAlpha = mAlpha_n;
+	mAlpha_in = mAlpha_in_n;
+	mAlpha_in_p = mAlpha_in_p_n;
+	mAlpha_in_true = mAlpha_in_true_n;
+	mAlpha_in_max = mAlpha_in_max_n;
+	mAlpha_in_min = mAlpha_in_min_n;
+	mFabric = mFabric_n;
+	mFabric_in = mFabric_in_n;
+	mDGamma = mDGamma_n;
+	restoreCommittedAux();
 	return 0;
 }
 
@@ -713,6 +747,8 @@ PM4Sand::recvSelf(int commitTag, Channel &theChannel,
 	mFabric(0) = data(92);		mFabric_n(0) = data(95);	 mFabric_in_n(0) = data(98);
 	mFabric(1) = data(93);		mFabric_n(1) = data(96);	 mFabric_in_n(1) = data(99);
 	mFabric(2) = data(94);		mFabric_n(2) = data(97);	 mFabric_in_n(2) = data(100);
+	mCe = GetStiffness(mK, mG);
+	saveCommittedAux();
 	return 0;
 }
 
@@ -781,12 +817,13 @@ PM4Sand::updateParameter(int responseID, Information &info)
 		mScheme = (int)info.theDouble;
 	}
 	// called update refShearModulus
-	else if (responseID == 6) {
-		m_G0 = info.theDouble;
-	}
-	// called update poissonRatio
-	else if (responseID == 7) {
-		m_nu = info.theDouble;
+	else if (responseID == 6 || responseID == 7) {
+		if (responseID == 6) m_G0 = info.theDouble;   // refShearModulus
+		else m_nu = info.theDouble;                   // poissonRatio
+		// refresh the committed moduli so the change applies from the next trial (they are restored there)
+		GetElasticModuli(mSigma_n, mK, mG, mMcur, mzcum);
+		mCe = GetStiffness(mK, mG);
+		saveCommittedAux();
 	}
 	//called update first call
 	else if (responseID == 8) {
@@ -804,6 +841,7 @@ PM4Sand::updateParameter(int responseID, Information &info)
 		m_PostShake = 1;
 		// mElastFlag = 1;
 		GetElasticModuli(mSigma, mK, mG, mMcur, mzcum);
+		saveCommittedAux();
 		opserr << this->getTag() << " activate post shaking reconsolidation" << endln;
 	}
 	else {
@@ -905,6 +943,7 @@ PM4Sand::initialize(Vector initStress)
 	mpzp = fmax(p0, m_Pmin) / 100.0;
 	mzxp = 0.0;
 	m_pzpFlag = true;
+	saveCommittedAux();
 	return 0;
 }
 
@@ -922,8 +961,19 @@ PM4Sand::initialize()
 
 	mzcum = 0.0;
 	mzpeak = m_z_max / 100000.0;
+	// state-dependent members that are otherwise only set by initialize(Vector) (FirstCall / revertToStart);
+	// give them defined values so nothing reads indeterminate memory before that
+	mMb = mMd = m_Mc;
+	mMcur = 0.0;
+	mKp = 0.0;
+	mpzp = m_P_atm / 100.0;
+	mzxp = 0.0;
+	m_pzpFlag = true;
+	mDGamma = mDGamma_n = 0.0;
+	mVoidRatio = m_e_init;
 	GetElasticModuli(mSig, mK, mG);
 	mCe = mCep = mCep_Consistent = GetStiffness(mK, mG);
+	saveCommittedAux();
 
 	return 0;
 }
@@ -1049,6 +1099,17 @@ PM4Sand::getElasticStrain() {
 /*************************************************************/
 void PM4Sand::integrate()
 {
+	// The first elastoplastic call initializes the back-stress ratio history, fabric and the
+	// stress-dependent parameters (z_max, Ado, Mb, Md, pzp) from the current state of stress.
+	// setParameter FirstCall still works: it initializes at once, and a value of 0
+	// re-arms this (it then repeats once at the next elastoplastic trial from the same stress).
+	if (me2p && m_FirstCall == 0) {
+		Vector sig(mSigma_n);
+		sig += mSigma_b;
+		initialize(sig);
+		m_FirstCall = 1;
+	}
+	restoreCommittedAux();
 	mAlpha = mAlpha_n;
 	mAlpha_in = mAlpha_in_n;
 	mAlpha_in_true = mAlpha_in_true_n;
@@ -1456,6 +1517,9 @@ void PM4Sand::ModifiedEuler(const Vector& CurStress, const Vector& CurStrain, co
 	}
 	while (T < 1.0)
 	{
+		// the last sub-step can be shorter than dT_min (dT = 1 - T); treat it as a minimum step, otherwise a
+		// rejected step is retried with the same size forever
+		bool atMin = (dT <= dT_min * (1.0 + 1.0e-10));
 		//NextVoidRatio = m_e_init - (1 + m_e_init) * GetTrace(CurStrain + T*(NextStrain - CurStrain));
 		tmp0 = NextStrain; tmp0 -= CurStrain; tmp0 *= T; tmp0 += CurStrain;
 		NextVoidRatio = m_e_init - (1 + m_e_init) * GetTrace(tmp0);
@@ -1529,7 +1593,7 @@ void PM4Sand::ModifiedEuler(const Vector& CurStress, const Vector& CurStrain, co
 		tmp0 = NextStress; tmp0 += dSigma1;   // tmp0 is NextStress + dSigma1 until line 1511
 		p = 0.5 * GetTrace(tmp0);
 		if (p < 0) {
-			if (dT == dT_min) {
+			if (atMin) {
 				if (debugFlag)
 					opserr << "Delta 1: p < 0";
 				NextElasticStrain = CurElasticStrain + (NextStrain - CurStrain);
@@ -1539,6 +1603,7 @@ void PM4Sand::ModifiedEuler(const Vector& CurStress, const Vector& CurStrain, co
 				return;
 			}
 			dT = fmax(0.1*dT, dT_min);
+			dT = fmin(dT, 1 - T);
 			continue;
 		}
 
@@ -1623,7 +1688,7 @@ void PM4Sand::ModifiedEuler(const Vector& CurStress, const Vector& CurStrain, co
 		p = 0.5 * GetTrace(nStress);
 		if (p < 0)
 		{
-			if (dT == dT_min) {
+			if (atMin) {
 				opserr << "Delta 2: p < 0";
 				NextElasticStrain = CurElasticStrain + (NextStrain - CurStrain);
 				NextStress = CurStress;
@@ -1632,6 +1697,7 @@ void PM4Sand::ModifiedEuler(const Vector& CurStress, const Vector& CurStrain, co
 				return;
 			}
 			dT = fmax(0.1 * dT, dT_min);
+			dT = fmin(dT, 1 - T);
 			continue;
 		}
 
@@ -1646,7 +1712,7 @@ void PM4Sand::ModifiedEuler(const Vector& CurStress, const Vector& CurStrain, co
 
 		if (curStepError > TolE) {
 			q = fmax(0.8 * sqrt(TolE / curStepError), 0.1);
-			if (dT == dT_min) {
+			if (atMin) {
 				// opserr << "reached dT_min\n";
 				// NextElasticStrain -= 0.5* (dPStrain1 + dPStrain2);
 				tmp0 = dPStrain1; tmp0 += dPStrain2; tmp0 *= 0.5;
@@ -1658,6 +1724,7 @@ void PM4Sand::ModifiedEuler(const Vector& CurStress, const Vector& CurStrain, co
 				T += dT;
 			}
 			dT = fmax(q * dT, dT_min);
+			dT = fmin(dT, 1 - T);
 		}
 		else {
 			// NextElasticStrain -= 0.5* (dPStrain1 + dPStrain2);
@@ -2173,7 +2240,7 @@ PM4Sand::Stress_Correction(Vector& NextStress, Vector& NextAlpha, const Vector& 
 			NextStress = NextStress - R*lambda;
 			NextAlpha = NextAlpha - dAlpha*lambda;
 			f = GetF(NextStress, NextAlpha);
-			if (abs(f) < mTolF) {
+			if (fabs(f) < mTolF) {
 				break;
 			}
 			if (i == maxIter)
@@ -2310,7 +2377,8 @@ PM4Sand::GetElastoPlasticTangent(const Vector& NextStress, const Matrix& aCe, co
 	Matrix aCep(3, 3);
 	aCep.Zero();
 	Vector temp1 = DoubleDot4_2(aCe, R);
-	Vector temp2 = DoubleDot2_4(n - 1 / 2 * DoubleDot2_2_Contr(n, r)*mI1, aCe*mIIco);
+	// df/dsigma = n - (1/2)(n:r) I in 2D (was "1 / 2", integer division = 0)
+	Vector temp2 = DoubleDot2_4(n - 0.5 * DoubleDot2_2_Contr(n, r)*mI1, aCe*mIIco);
 	double temp3 = DoubleDot2_2_Contr(temp2, R) + K_p;
 	if (temp3 < small) {
 		aCep = aCe;
@@ -2446,7 +2514,10 @@ PM4Sand::GetStateDependent(const Vector &stress, const Vector &alpha, const Vect
 		Cpmin = 1.0 / (1.0 + pow((m_Pmin2 / p), 2));
 		Czin2 = (1 + Czin1*(zcum - zpeak) / 3.0 / m_z_max) / (1 + 3.0 * Czin1*(zcum - zpeak) / 3.0 / m_z_max);
 		// double temp = pow((1.0 - Macauley(DoubleDot2_2_Contr(-1.0 * fabric, n)) * root12 / zpeak), 3);
-		temp = pow((1.0 - Macauley(DoubleDot2_2_Contr(minusFabric, n)) * root12 / zpeak), 3);
+		// zpeak is the peak |z| to date; within a step the trial fabric can exceed the committed peak, which would
+		// make the base negative and the Ad denominator zero or negative, so use max(zpeak, |z|)
+		double zpk = fmax(zpeak, sqrt(DoubleDot2_2_Contr(fabric, fabric) / 2.0));
+		temp = pow(fmax(0.0, 1.0 - Macauley(DoubleDot2_2_Contr(minusFabric, n)) * root12 / zpk), 3);
 		Ad = m_Ado * Czin2 / ((pow(zcum, 2) / m_z_max)* temp * pow(m_ce, 2)*Cpzp*Cpmin*Czin1 + 1.0);
 		// D = Ad * DoubleDot2_2_Contr(alphaD - alpha, n);
 		D = Ad * DoubleDot2_2_Contr(alphaD_alpha, n);
