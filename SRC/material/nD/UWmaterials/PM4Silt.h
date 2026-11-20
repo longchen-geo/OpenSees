@@ -196,6 +196,13 @@ protected:
 	double mC_MB;      // constant to calculate Mb for dense of critical states
 	double mMd;
 	double mMcur;       // current stress ratio
+	// committed copies of the state-dependent quantities that the trial integration overwrites
+	// (restored at the start of every trial so the result does not depend on earlier iterations)
+	Matrix mCe_n, mCep_n;
+	double mK_n, mG_n, mKp_n, mpzp_n, mzxp_n, mMb_n, mMd_n, mMcur_n;
+	bool   m_pzpFlag_n;
+	void   saveCommittedAux(void);
+	void   restoreCommittedAux(void);
 	Vector mTracker;        // tracker of internal variables;
 
 	double	mTolF;			// max drift from yield surface
