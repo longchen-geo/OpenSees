@@ -22,10 +22,10 @@
 // Computational Geomechanics Group
 // University of Washington
 // Date:           Nov 2016
-// Last Modified:  Sep 2018
+// Last Modified:  Nov 2026
 
 // Description: This file contains the implementation for the PM4Sand class.
-// PM4Sand(Version 3.1): A Sand Plasticity Model For Earthquake Engineering Applications
+// PM4Sand (Version 3.3): A Sand Plasticity Model For Earthquake Engineering Applications
 // by R.W.Boulanger and K.Ziotopoulou
 // Oct 2017
 
@@ -193,6 +193,7 @@ protected:
 	double mMb;
 	double mMd;
 	double mMcur;       // current stress ratio
+	double mCsrInit;    // C_SR numerator at model initialization (v3.3 Eq. 24 denominator)
 	// committed copies of the state-dependent quantities that the trial integration overwrites
 	// (restored at the start of every trial so the result does not depend on earlier iterations)
 	Matrix mCe_n, mCep_n;
@@ -262,6 +263,8 @@ protected:
 	static const double		small;
 	static const bool		debugFlag;
 	static const double		maxStrainInc;
+	static const double		m_Csr0;      // C_SR,o in Eq. 24
+	static const double		m_msr;       // m_SR in Eq. 24
 	static const char unsigned	mMaxSubStep; // Max number of substepping
 
 											 //Member Functions specific for PM4Sand model

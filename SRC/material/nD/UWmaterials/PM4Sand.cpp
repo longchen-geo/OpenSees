@@ -22,12 +22,22 @@
 // Computational Geomechanics Group
 // University of Washington
 // Date:           Nov 2016
-// Last Modified:  Aug 2019
+// Last Modified:  Nov 2026
 
 // Description: This file contains the implementation for the PM4Sand class.
-// PM4Sand(Version 3.1): A Sand Plasticity Model For Earthquake Engineering Applications
-// by R.W.Boulanger and K.Ziotopoulou
-// Oct 2017
+// PM4Sand (Version 3.3): A Sand Plasticity Model For Earthquake Engineering Applications
+// by R.W.Boulanger and K.Ziotopoulou, Report UCD/CGM-23/01, June 2023 (revised May 2024).
+// Changes from the Version 3.1 implementation (Nov 2026):
+//   - C_SR normalized by its value at initialization and limited to <= 1 (Eq. 24)
+//   - default F_sed,min = 0.04 (Eq. 91); F_sed uses the squared ratio of Eq. 89 (PostShake only)
+//   - initial back-stress ratio alpha_in = alpha_o, limited to a stress ratio of 0.9 Mb (Table 3.2 step 5)
+// Input arguments are unchanged. The commit-time clip of the stress ratio to Mb is kept (see commitState).
+// Robustness fixes (Nov 29 2026, PM4Sand_v33_verification/05_robustness_fixes.md): p < 0 at the minimum
+// sub-step of ModifiedEuler no longer discards the increment; forced-accept sub-steps keep their fabric
+// increment; the Stress_Correction fallback works; setParameter FirstCall reads the value given and keeps the
+// stored stress offset; more checks of the input values.
+// Fabric rate (Nov 30 2026, PM4Sand_v33_verification/08_q26_fabric.md): fabric grows with the half norm of the
+// deviatoric strain increment, as in the FLAC2D plugin, instead of <L> (see PM4SAND_FABRATE below).
 
 #include <PM4Sand.h>
 #include <MaterialResponse.h>
@@ -38,6 +48,18 @@
 #include <algorithm>
 #define fmax std::max
 #define fmin std::min
+#endif
+
+// Rate of fabric growth, Eq. 57: dz = -c_z / (1 + <z_cum/(2 z_max) - 1>) <-dEps_v^p> (z_max n + z), written in the code
+// as <L> <-D>. The FLAC2D PM4Sand v3.3 plugin instead uses the half norm of the deviatoric strain increment,
+// sqrt(de:de/2), in place of <L> (its z state over 13,696 element-test intervals: ratio 1.001 with this rate, 0.755
+// with <L>). The plugin form is used here to match FLAC2D (08_q26_fabric.md, developer question Q26): the FLAC cyclic
+// error halves and reconsolidation with PostShake moves closer to FLAC. Compile with -DPM4SAND_FABRIC_PLASTIC for <L>.
+// Fabric still changes only on loading (L >= 0) with D < 0 and (alpha_d - alpha):n < 0.
+#ifdef PM4SAND_FABRIC_PLASTIC
+#define PM4SAND_FABRATE(L, dE) Macauley(L)
+#else
+#define PM4SAND_FABRATE(L, dE) (sqrt(DoubleDot2_2_Contr(ToContraviant(dE), ToContraviant(dE)) / 2.0))
 #endif
 
 #define INT_ModifiedEuler 1
@@ -52,6 +74,8 @@ const double		PM4Sand::two3 = 2.0 / 3.0;
 const double		PM4Sand::root23 = sqrt(2.0 / 3.0);
 const double		PM4Sand::small = 1e-10;
 const double		PM4Sand::maxStrainInc = 1e-5;
+const double		PM4Sand::m_Csr0 = 0.5;   // C_SR,o (v3.3 Table 2.1)
+const double		PM4Sand::m_msr = 4.0;    // m_SR (v3.3 Table 2.1)
 const bool  		PM4Sand::debugFlag = false;
 char unsigned		PM4Sand::me2p = 0;
 
@@ -126,11 +150,44 @@ OPS_PM4SandMaterial(void)
 	}
 
 	numData = numArgs - 5;
+	if (numData > 24) {
+		// oData holds 24 values; more arguments would be written past its end
+		opserr << "WARNING nDMaterial PM4Sand " << tag << ": too many arguments; PM4Sand takes "
+			"Dr G0 hpo rho and at most 24 optional values" << endln;
+		return 0;
+	}
 	if (numData != 0)
 		if (OPS_GetDouble(&numData, oData) != 0) {
 			opserr << "WARNING invalid material data for nDMaterial PM4Sand material  with tag: " << tag << endln;
 			return 0;
 		}
+
+	// reject inputs that give a zero stiffness or a division by zero (negative optional inputs select defaults)
+	{
+		double emax = (oData[2] < 0.0) ? 0.8 : oData[2];
+		double emin = (oData[3] < 0.0) ? 0.5 : oData[3];
+		const char* err = 0;
+		if (dData[0] <= 0.0) err = "Dr must be positive";
+		else if (dData[1] <= 0.0) err = "G0 must be positive";
+		else if (dData[2] <= 0.0) err = "hpo must be positive";
+		else if (dData[3] < 0.0) err = "rho must not be negative";
+		else if (oData[0] == 0.0) err = "P_atm must be positive (a negative value selects 101.3)";
+		else if (emax <= emin) err = "emax must be larger than emin";
+		else if (oData[7] == 0.0) err = "z_max must be positive (a negative value selects the default)";
+		else if (oData[10] == 0.0 || oData[10] >= 90.0) err = "phi_cv must be between 0 and 90 degrees";
+		else if (oData[11] >= 0.5) err = "nu must be less than 0.5";
+		// zero is taken literally (a negative value selects the default); these inputs break the model
+		// (C_DR = 0 divides by zero in Drot, h0 = 0 and m = 0 give 0/0; a default C_DR <= 0 flips the sign of Drot)
+		else if (oData[1] == 0.0) err = "h0 must be positive (a negative value selects the default)";
+		else if (oData[13] == 0.0) err = "C_DR must be positive (a negative value selects the default)";
+		else if (oData[13] < 0.0 && 5.0 + 25.0 * (dData[0] - 0.35) <= 0.0)
+			err = "the default C_DR = 5 + 25 (Dr - 0.35) is not positive for Dr <= 0.15; give C_DR";
+		else if (oData[17] == 0.0) err = "m must be positive (a negative value selects 0.01)";
+		if (err) {
+			opserr << "WARNING nDMaterial PM4Sand " << tag << ": " << err << endln;
+			return 0;
+		}
+	}
 
 	theMaterial = new PM4Sand(tag, ND_TAG_PM4Sand, dData[0], dData[1], dData[2], dData[3], oData[0], oData[1], oData[2],
 		oData[3], oData[4], oData[5], oData[6], oData[7], oData[8],
@@ -214,7 +271,8 @@ PM4Sand::PM4Sand(int tag, int classTag, double Dr, double G0, double hp0, double
 	m_Q = (Q < 0) ? 10.0: Q;
 	m_R = (R < 0) ? 1.5 : R;
 	m_m = (m < 0) ? 0.01 : m;
-	m_Fsed_min = (Fsed_min < 0.0) ? (0.03 * exp(2.6 * m_Dr)) : Fsed_min;
+	// v3.3 Eq. 91: default F_sed,min = 0.04 (v3.1 used 0.03 exp(2.6 D_R) <= 0.99)
+	m_Fsed_min = (Fsed_min < 0.0) ? 0.04 : Fsed_min;
 	m_Fsed_min = fmin(m_Fsed_min, 0.99);
 	m_p_sedo = (p_sdeo < 0.0) ? (m_P_atm / 5.0) : p_sdeo;
 	m_FirstCall = 0;
@@ -299,7 +357,8 @@ PM4Sand::PM4Sand(int tag, double Dr, double G0, double hp0, double mDen, double 
 	m_Q = (Q < 0) ? 10.0 : Q;
 	m_R = (R < 0) ? 1.5 : R;
 	m_m = (m < 0) ? 0.01 : m;
-	m_Fsed_min = (Fsed_min < 0.0) ? (0.03 * exp(2.6 * m_Dr)) : Fsed_min;
+	// v3.3 Eq. 91: default F_sed,min = 0.04 (v3.1 used 0.03 exp(2.6 D_R) <= 0.99)
+	m_Fsed_min = (Fsed_min < 0.0) ? 0.04 : Fsed_min;
 	m_Fsed_min = fmin(m_Fsed_min, 0.99);
 	m_p_sedo = (p_sdeo < 0.0) ? (m_P_atm / 5.0) : p_sdeo;
 	m_FirstCall = 0;
@@ -416,11 +475,16 @@ PM4Sand::commitState(void)
 	Vector n(3), R(3), dFabric(3);
 	this->GetElasticModuli(mSigma, mK, mG, mMcur, mzcum);
 
-	if (mMcur > mMb && me2p) {
+	// Keep the stress ratio within the bounding surface (v3.3 Sec. 3.2: the zone-averaged stress ratio is
+	// projected back to the bounding surface). Table 3.1 steps 6.b.iii and 9 say "the greater of the bounding
+	// and dilatancy surfaces"; that form was tested (Nov 2026) and gives no change in DSS or cyclic tests but
+	// turns contraction into dilation in drained PSC at 64 atm (Dr 55 %), unlike manual Fig. 4.13, so Mb is kept.
+	double Mclip = mMb;
+	if (mMcur > Mclip && me2p) {
 		double p = 0.5 * GetTrace(mSigma);
-		Vector r = (mSigma - p * mI1) * (mMb / mMcur / p);
+		Vector r = (mSigma - p * mI1) * (Mclip / mMcur / p);
 		mSigma = p * mI1 + r * p;
-		mAlpha = r * (mMb - m_m) / mMb;
+		mAlpha = r * (Mclip - m_m) / Mclip;
 	}
 	mAlpha_in_n = mAlpha_in;
 	mAlpha_n = mAlpha;
@@ -587,7 +651,7 @@ PM4Sand::sendSelf(int commitTag, Channel &theChannel)
 {
 
 	int res = 0;
-	static Vector data(101);
+	static Vector data(102);
 
 	data(0) = this->getTag();
 
@@ -657,6 +721,7 @@ PM4Sand::sendSelf(int commitTag, Channel &theChannel)
 	data(92) = mFabric(0);		data(95) = mFabric_n(0);	 data(98) = mFabric_in_n(0);
 	data(93) = mFabric(1);		data(96) = mFabric_n(1);	 data(99) = mFabric_in_n(1);
 	data(94) = mFabric(2);		data(97) = mFabric_n(2);	 data(100) = mFabric_in_n(2);
+	data(101) = mCsrInit;
 
 	res = theChannel.sendVector(this->getDbTag(), commitTag, data);
 	if (res < 0) {
@@ -672,7 +737,7 @@ PM4Sand::recvSelf(int commitTag, Channel &theChannel,
 	FEM_ObjectBroker &theBroker)
 {
 	int res = 0;
-	static Vector data(101);
+	static Vector data(102);
 
 	res = theChannel.recvVector(this->getDbTag(), commitTag, data);
 	if (res < 0) {
@@ -747,6 +812,7 @@ PM4Sand::recvSelf(int commitTag, Channel &theChannel,
 	mFabric(0) = data(92);		mFabric_n(0) = data(95);	 mFabric_in_n(0) = data(98);
 	mFabric(1) = data(93);		mFabric_n(1) = data(96);	 mFabric_in_n(1) = data(99);
 	mFabric(2) = data(94);		mFabric_n(2) = data(97);	 mFabric_in_n(2) = data(100);
+	mCsrInit = data(101);
 	mCe = GetStiffness(mK, mG);
 	saveCommittedAux();
 	return 0;
@@ -827,8 +893,17 @@ PM4Sand::updateParameter(int responseID, Information &info)
 	}
 	//called update first call
 	else if (responseID == 8) {
-		m_FirstCall = info.theInt;
-		initialize(mSigma_n);
+		// setParameter -val v ... FirstCall: Parameter::update(double) sets only info.theDouble (theInt was read
+		// before, an unset value). Initialize now from the committed stress plus the stored offset mSigma_b
+		// (previously initialize(mSigma_n) dropped mSigma_b, so the returned stress jumped by the offset); with
+		// v = 0 it repeats once at the next elastoplastic trial from the same stress (see integrate).
+		m_FirstCall = (int)info.theDouble;
+		{
+			Vector sig(mSigma_n);
+			sig += mSigma_b;
+			initialize(sig);
+			mSigma = mSigma_n;
+		}
 		opserr << this->getTag() << " initialize" << endln;
 	}
 	// called update voidRatio
@@ -917,22 +992,30 @@ PM4Sand::initialize(Vector initStress)
 		mSigma_n = p0 * mI1 + r * p0;
 		mSigma_b = initStress - mSigma_n;
 		mAlpha_n = r * (Mcut - m_m) / Mcut;
+		Mfin = Mcut;
 	}
+	if (p0 <= m_Pmin)
+		Mfin = 0.0;
+	// v3.3 Eq. 24: C_SR is normalized by its value at initialization (stress ratio after the
+	// adjustment above, Mb at the initial state), so that C_SR = 1 at initialization
+	mCsrInit = 1.0 - m_Csr0 * fmin(1.0, pow(Mfin / mMb, m_msr));
 	mzcum = 0.0;
 	GetElasticModuli(mSigma_n, mK, mG, mMcur, mzcum);
 	mCe = mCep = mCep_Consistent = GetStiffness(mK, mG);
 	mKp = 100 * mG;
 	mAlpha = mAlpha_n;
-	mAlpha_in.Zero();
-	mAlpha_in_n.Zero();
-	mAlpha_in_p.Zero();
-	mAlpha_in_p_n.Zero();
-	mAlpha_in_true = mAlpha_n;
-	mAlpha_in_true_n = mAlpha_n;
-	mAlpha_in_max = mAlpha_n;
-	mAlpha_in_max_n = mAlpha_n;
-	mAlpha_in_min = mAlpha_n;
-	mAlpha_in_min_n = mAlpha_n;
+	// v3.3 Table 3.2 step 5 (Section 2.5): the initial back-stress ratio equals the current back-stress
+	// ratio, scaled so that its stress ratio is <= 0.9 Mb; the other history terms are set equal to it
+	// (previously alpha_in = alpha_in_p = 0, which differs from both the v3.1 and v3.3 manuals)
+	if (Mfin > 0.9 * mMb)
+		mAlpha_in = mAlpha_n * (0.9 * mMb / Mfin);
+	else
+		mAlpha_in = mAlpha_n;
+	mAlpha_in_n = mAlpha_in;
+	mAlpha_in_p = mAlpha_in_p_n = mAlpha_in;
+	mAlpha_in_true = mAlpha_in_true_n = mAlpha_in;
+	mAlpha_in_max = mAlpha_in_max_n = mAlpha_in;
+	mAlpha_in_min = mAlpha_in_min_n = mAlpha_in;
 	mFabric.Zero();
 	mFabric_in.Zero();
 	mFabric_in_n.Zero();
@@ -965,6 +1048,7 @@ PM4Sand::initialize()
 	// give them defined values so nothing reads indeterminate memory before that
 	mMb = mMd = m_Mc;
 	mMcur = 0.0;
+	mCsrInit = 1.0;
 	mKp = 0.0;
 	mpzp = m_P_atm / 100.0;
 	mzxp = 0.0;
@@ -1396,11 +1480,11 @@ void PM4Sand::ForwardEuler(const Vector& CurStress, const Vector& CurStrain, con
 			dSigma += tmp2; dSigma += tmp1;
 			// update fabric
 			if (DoubleDot2_2_Contr(alphaD - CurAlpha, n) < 0.0) {
-				// dFabric = m_cz / (1 + Macauley(mzcum / 2.0 / m_z_max - 1.0)) * Macauley(NextL)*MacauleyIndex(-D)*(m_z_max * n + CurFabric);
+				// dFabric = m_cz / (1 + Macauley(mzcum / 2.0 / m_z_max - 1.0)) * PM4SAND_FABRATE(NextL, dDevStrain)*MacauleyIndex(-D)*(m_z_max * n + CurFabric);
 				dFabric = n;
 				dFabric *= m_z_max;
 				dFabric += CurFabric;
-				dFabric *= (-1.0 * m_cz / (1 + Macauley(mzcum / 2.0 / m_z_max - 1.0)) * Macauley(NextL) * MacauleyIndex(-D));
+				dFabric *= (-1.0 * m_cz / (1 + Macauley(mzcum / 2.0 / m_z_max - 1.0)) * PM4SAND_FABRATE(NextL, dDevStrain) * MacauleyIndex(-D));
 			}
 			// update alpha
 			// dAlpha = two3 * NextL * h * b;
@@ -1499,6 +1583,13 @@ void PM4Sand::ModifiedEuler(const Vector& CurStress, const Vector& CurStrain, co
 	Vector nStress(3), nAlpha(3), nFabric(3);
 	Vector dSigma1(3), dSigma2(3), dAlpha1(3), dAlpha2(3), dFabric1(3), dFabric2(3), dPStrain1(3), dPStrain2(3);
 	double T = 0.0, dT = 1.0, dT_min = 1e-4, TolE = 1e-5;
+	// elastic stress increment of a sub-step (used when p < 0 at the minimum sub-step)
+	auto ElasticSubstep = [this](Vector& sig, const Vector& dDev, double dVol, double GG, double KK) {
+		Vector t(ToContraviant(dDev)); t *= (2.0 * GG);
+		sig += t;
+		t = mI1; t *= (KK * dVol);
+		sig += t;
+	};
 
 	// NextElasticStrain = CurElasticStrain + (NextStrain - CurStrain);
 	NextElasticStrain = CurElasticStrain; NextElasticStrain += NextStrain; NextElasticStrain -= CurStrain;
@@ -1576,11 +1667,11 @@ void PM4Sand::ModifiedEuler(const Vector& CurStress, const Vector& CurStrain, co
 				alphaD_NextAlpha = alphaD; alphaD_NextAlpha -= NextAlpha;
 				if (DoubleDot2_2_Contr(alphaD_NextAlpha, n) < 0.0) {
 					// Equation 57
-					// dFabric1 = -1.0 * m_cz / (1 + Macauley(mzcum / 2.0 / m_z_max - 1.0)) * Macauley(NextL)*MacauleyIndex(-D)*(m_z_max * n + NextFabric);
+					// dFabric1 = -1.0 * m_cz / (1 + Macauley(mzcum / 2.0 / m_z_max - 1.0)) * PM4SAND_FABRATE(NextL, dDevStrain)*MacauleyIndex(-D)*(m_z_max * n + NextFabric);
 					dFabric1 = n;
 					dFabric1 *= m_z_max;
 					dFabric1 += NextFabric;
-					dFabric1 *= (-1.0 * m_cz / (1 + Macauley(mzcum / 2.0 / m_z_max - 1.0)) * Macauley(NextL) * MacauleyIndex(-D));
+					dFabric1 *= (-1.0 * m_cz / (1 + Macauley(mzcum / 2.0 / m_z_max - 1.0)) * PM4SAND_FABRATE(NextL, dDevStrain) * MacauleyIndex(-D));
 				}
 				// dPStrain1 = NextL * ToCovariant(R1);
 				// dAlpha1 = two3 * NextL * h * b;
@@ -1594,13 +1685,19 @@ void PM4Sand::ModifiedEuler(const Vector& CurStress, const Vector& CurStrain, co
 		p = 0.5 * GetTrace(tmp0);
 		if (p < 0) {
 			if (atMin) {
+				// p < 0 at the minimum sub-step. This happens when the denominator of the loading index,
+				// Kp + 2G - K D n:r, is near zero (large contraction D near the bounding surface), so L is very
+				// large. Take this sub-step (1e-4 of the call) elastically, then continue with the rest of the
+				// increment. (Previously the whole increment was discarded: the stress, back-stress and fabric
+				// were reset to the start of the call, including sub-steps already accepted, and the full strain
+				// increment was booked as elastic strain with no stress change.)
 				if (debugFlag)
-					opserr << "Delta 1: p < 0";
-				NextElasticStrain = CurElasticStrain + (NextStrain - CurStrain);
-				NextStress = CurStress;
-				NextAlpha = CurAlpha;
-				NextFabric = CurFabric;
-				return;
+					opserr << "Delta 1: p < 0 at the minimum sub-step";
+				ElasticSubstep(NextStress, dDevStrain, dVolStrain, G, K);
+				Stress_Correction(NextStress, NextAlpha, alpha_in, alpha_in_p, CurFabric, NextVoidRatio);
+				T += dT;
+				dT = fmin(dT, 1 - T);
+				continue;
 			}
 			dT = fmax(0.1*dT, dT_min);
 			dT = fmin(dT, 1 - T);
@@ -1653,12 +1750,12 @@ void PM4Sand::ModifiedEuler(const Vector& CurStress, const Vector& CurStrain, co
 				alphaD_NextAlpha = alphaD; alphaD_NextAlpha -= NextAlpha; alphaD_NextAlpha -= dAlpha1;
 				if (DoubleDot2_2_Contr(alphaD_NextAlpha, n) < 0.0) {
 					// Equation 57
-					//dFabric2 = -1.0 * m_cz / (1 + Macauley(mzcum / 2.0 / m_z_max - 1.0)) * Macauley(NextL)*MacauleyIndex(-D)*(m_z_max * n + NextFabric + dFabric1);
+					//dFabric2 = -1.0 * m_cz / (1 + Macauley(mzcum / 2.0 / m_z_max - 1.0)) * PM4SAND_FABRATE(NextL, dDevStrain)*MacauleyIndex(-D)*(m_z_max * n + NextFabric + dFabric1);
 					dFabric2 = n;
 					dFabric2 *= m_z_max;
 					dFabric2 += NextFabric;
 					dFabric2 += dFabric1;
-					dFabric2 *= (-1.0 * m_cz / (1 + Macauley(mzcum / 2.0 / m_z_max - 1.0)) * Macauley(NextL) * MacauleyIndex(-D));
+					dFabric2 *= (-1.0 * m_cz / (1 + Macauley(mzcum / 2.0 / m_z_max - 1.0)) * PM4SAND_FABRATE(NextL, dDevStrain) * MacauleyIndex(-D));
 				}
 				// dPStrain2 = NextL * mIIco * R2;
 				// dAlpha2 = two3 * NextL * h * b;
@@ -1689,12 +1786,14 @@ void PM4Sand::ModifiedEuler(const Vector& CurStress, const Vector& CurStrain, co
 		if (p < 0)
 		{
 			if (atMin) {
-				opserr << "Delta 2: p < 0";
-				NextElasticStrain = CurElasticStrain + (NextStrain - CurStrain);
-				NextStress = CurStress;
-				NextAlpha = CurAlpha;
-				NextFabric = CurFabric;
-				return;
+				// p < 0 at the minimum sub-step: as for Delta 1 above (the message was not guarded before)
+				if (debugFlag)
+					opserr << "Delta 2: p < 0 at the minimum sub-step";
+				ElasticSubstep(NextStress, dDevStrain, dVolStrain, G, K);
+				Stress_Correction(NextStress, NextAlpha, alpha_in, alpha_in_p, CurFabric, NextVoidRatio);
+				T += dT;
+				dT = fmin(dT, 1 - T);
+				continue;
 			}
 			dT = fmax(0.1 * dT, dT_min);
 			dT = fmin(dT, 1 - T);
@@ -1719,6 +1818,7 @@ void PM4Sand::ModifiedEuler(const Vector& CurStress, const Vector& CurStrain, co
 				NextElasticStrain -= tmp0;
 				NextStress = nStress;
 				NextAlpha = nAlpha;
+				NextFabric = nFabric;   // was missing: the fabric increment of a forced-accept sub-step was lost
 				Stress_Correction(NextStress, NextAlpha, alpha_in, alpha_in_p, CurFabric, NextVoidRatio);
 				//Stress_Correction(NextStress, NextAlpha, dAlpha, m_m, 0.5 * (R1 + R2), n, r);
 				T += dT;
@@ -1819,7 +1919,7 @@ void PM4Sand::RungeKutta4(const Vector& CurStress, const Vector& CurStrain, cons
 					(2.0 * mG * n + mK * D * mI1);
 				// update fabric
 				if (DoubleDot2_2_Contr(alphaD - CurAlpha, n) < 0.0) {
-					dFabric1 = -1.0 * m_cz / (1 + Macauley(mzcum / 2.0 / m_z_max - 1.0)) * Macauley(NextL)*MacauleyIndex(-D)*(m_z_max * n + CurFabric);
+					dFabric1 = -1.0 * m_cz / (1 + Macauley(mzcum / 2.0 / m_z_max - 1.0)) * PM4SAND_FABRATE(NextL, dDevStrain)*MacauleyIndex(-D)*(m_z_max * n + CurFabric);
 				}
 				dPStrain1 = NextL * mIIco * R1;
 				dAlpha1 = two3 * NextL * h * b;
@@ -1860,7 +1960,7 @@ void PM4Sand::RungeKutta4(const Vector& CurStress, const Vector& CurStrain, cons
 					(2.0 * mG * n + mK * D * mI1);
 				// update fabric
 				if (DoubleDot2_2_Contr(alphaD - CurAlpha, n) < 0.0) {
-					dFabric2 = -1.0 * m_cz / (1 + Macauley(mzcum / 2.0 / m_z_max - 1.0)) * Macauley(NextL)*MacauleyIndex(-D)*(m_z_max * n + CurFabric + 0.5 * dFabric1);
+					dFabric2 = -1.0 * m_cz / (1 + Macauley(mzcum / 2.0 / m_z_max - 1.0)) * PM4SAND_FABRATE(NextL, dDevStrain)*MacauleyIndex(-D)*(m_z_max * n + CurFabric + 0.5 * dFabric1);
 				}
 				dPStrain2 = NextL * mIIco * R2;
 				dAlpha2 = two3 * NextL * h * b;
@@ -1901,7 +2001,7 @@ void PM4Sand::RungeKutta4(const Vector& CurStress, const Vector& CurStrain, cons
 					(2.0 * mG * n + mK * D * mI1);
 				// update fabric
 				if (DoubleDot2_2_Contr(alphaD - CurAlpha, n) < 0.0) {
-					dFabric3 = -1.0 * m_cz / (1 + Macauley(mzcum / 2.0 / m_z_max - 1.0)) * Macauley(NextL)*MacauleyIndex(-D)*(m_z_max * n + CurFabric + 0.5 * dFabric2);
+					dFabric3 = -1.0 * m_cz / (1 + Macauley(mzcum / 2.0 / m_z_max - 1.0)) * PM4SAND_FABRATE(NextL, dDevStrain)*MacauleyIndex(-D)*(m_z_max * n + CurFabric + 0.5 * dFabric2);
 				}
 				dPStrain3 = NextL * mIIco * R3;
 				dAlpha3 = two3 * NextL * h * b;
@@ -1942,7 +2042,7 @@ void PM4Sand::RungeKutta4(const Vector& CurStress, const Vector& CurStrain, cons
 					(2.0 * mG * n + mK * D * mI1);
 				// update fabric
 				if (DoubleDot2_2_Contr(alphaD - CurAlpha, n) < 0.0) {
-					dFabric4 = -1.0 * m_cz / (1 + Macauley(mzcum / 2.0 / m_z_max - 1.0)) * Macauley(NextL)*MacauleyIndex(-D)*(m_z_max * n + CurFabric + dFabric3);
+					dFabric4 = -1.0 * m_cz / (1 + Macauley(mzcum / 2.0 / m_z_max - 1.0)) * PM4SAND_FABRATE(NextL, dDevStrain)*MacauleyIndex(-D)*(m_z_max * n + CurFabric + dFabric3);
 				}
 				dPStrain4 = NextL * mIIco * R4;
 				dAlpha4 = two3 * NextL * h * b;
@@ -2178,40 +2278,30 @@ PM4Sand::Stress_Correction(Vector& NextStress, Vector& NextAlpha, const Vector& 
 
 				p = fmax(0.5 * GetTrace(nStress), m_Pmin);
 			}
-			// if (fabs(fr) < fabs(GetF(NextStress, NextAlpha))) {
-			// 	NextStress = nStress;
-			// 	NextAlpha = nAlpha;
-			// }
 			if (debugFlag) {
 				opserr << "Still outside with f =  " << fr << endln;
 				opserr << "NextStress = " << NextStress;
 				opserr << "nStress = " << nStress;
 				opserr << "NextAlpha = " << NextAlpha;
 			}
-			dSigma = NextStress - mSigma;
-			dSigma.Zero(); dSigma += NextStress; dSigma -= mSigma;
-			double alpha_up = 1.0;
-			double alpha_mid = 0.5;
-			double alpha_down = 0.0;
-			// double fr_old = GetF(mSigma + alpha_mid * dSigma, NextAlpha);
-			tmp0 = dSigma; tmp0 *= alpha_mid; tmp0 += mSigma;
-			double fr_old = GetF(tmp0, NextAlpha);
-			for (int jj = 0; jj < maxIter; jj++) {
-				if (fr_old < 0.0) {
-					alpha_down = alpha_mid;
-					alpha_mid = 0.5 * (alpha_up + alpha_mid);
-				}
-				else {
-					alpha_up = alpha_mid;
-					alpha_mid = 0.5 * (alpha_down + alpha_mid);
-				}
-				// fr_old = GetF(mSigma + alpha_mid * dSigma, NextAlpha);
-				tmp0 = dSigma; tmp0 *= alpha_mid; tmp0 += mSigma;
-				fr_old = GetF(tmp0, NextAlpha);
-				if (fabs(fr_old) < mTolF) {
-					// NextStress = mSigma + alpha_mid * dSigma;
-					NextStress = dSigma; NextStress *= alpha_mid; NextStress += mSigma;
-					break;
+			// Fallback when the iterations above do not converge. (Previously the code bisected between mSigma
+			// and NextStress, but NextStress is a reference to mSigma on every call path, so the bisection did
+			// nothing and the stress was left outside the yield surface; the improved iterate was discarded.)
+			// Keep the iterate with the smaller |f|, then project the back-stress ratio along (r - alpha) onto
+			// the yield surface, |r - alpha| = sqrt(1/2) m, which gives f = 0 exactly without changing the
+			// stress (a back-stress-only correction, as FLAC does, manual Sec. 3.2).
+			if (fabs(fr) < fabs(GetF(NextStress, NextAlpha))) {
+				NextStress = nStress;
+				NextAlpha = nAlpha;
+			}
+			p = 0.5 * GetTrace(NextStress);
+			if (fabs(GetF(NextStress, NextAlpha)) >= mTolF && p > small) {
+				r = GetDevPart(NextStress); r /= p;
+				tmp0 = r; tmp0 -= NextAlpha;      // r - alpha
+				double nr = GetNorm_Contr(tmp0);
+				if (nr > small) {
+					tmp0 *= (root12 * m_m / nr);
+					NextAlpha = r; NextAlpha -= tmp0;
 				}
 			}
 		}
@@ -2297,15 +2387,16 @@ void
 PM4Sand::GetElasticModuli(const Vector& sigma, double &K, double &G, double &Mcur, const double& zcum)
 // Calculates G, K, including effects of fabric and current stress ratio
 {
-	int msr = 4;
-	double Csr0 = 0.5;
 	double pn = 0.5 * GetTrace(sigma);
 	pn = (pn <= m_Pmin) ? m_Pmin : pn;
 	double qn = 2 * sqrt(pow((0.5*(sigma(0) - sigma(1))), 2) + pow(sigma(2), 2));
 	//double q = sqrt(2.0 * DoubleDot2_2_Contr(GetDevPart(sigma), GetDevPart(sigma)));
 	// Mcur = 2 * sqrt(2) * GetNorm_Contr(GetDevPart(sigma)) / GetTrace(sigma);
 	Mcur = qn / pn;
-	double Csr = 1 - Csr0 * fmin(1.0, pow((Mcur / mMb), msr));
+	// v3.3 Eq. 24: C_SR = [1 - C_SR,o (M/Mb)^m_SR] / [1 - C_SR,o (M/Mb)^m_SR]_initial <= 1
+	// ((M/Mb)^m_SR is capped at 1 so that C_SR stays positive when M > Mb)
+	double Csr = 1 - m_Csr0 * fmin(1.0, pow((Mcur / mMb), m_msr));
+	Csr = fmin(Csr / fmax(mCsrInit, small), 1.0);
 	double temp = zcum / m_z_max;
 	if (me2p == 0)
 		G = m_G0 * m_P_atm;
@@ -2315,7 +2406,9 @@ PM4Sand::GetElasticModuli(const Vector& sigma, double &K, double &G, double &Mcu
 			// reduce elastic shear modulus for post shaking consolidation
 			double p = 0.5 * GetTrace(sigma);
 			double p_sed = m_p_sedo * (mzcum / (mzcum + m_z_max)) * pow(Macauley(1 - mMcur / mMd), 0.25);
-			double F_sed = fmin(m_Fsed_min + (1 - m_Fsed_min) * (p / 20.0 / (p_sed + small)), 1.0);
+			// Eq. 89 (v3.3 text): F_sed = F_sed,min + (1 - F_sed,min) (p / (20 p_sed))^2 <= 1. Table 2.1 prints the
+			// ratio without the square; the squared form reproduces manual Fig. 4.21 (checked Nov 2026)
+			double F_sed = fmin(m_Fsed_min + (1 - m_Fsed_min) * pow(p / 20.0 / (p_sed + small), 2), 1.0);
 			G = G * F_sed;
 		}
 	}
@@ -2540,8 +2633,12 @@ PM4Sand::GetStateDependent(const Vector &stress, const Vector &alpha, const Vect
 		Cdz = fmax((1 - Crot2*sqrt(2.0)*zpeak / m_z_max)*(m_z_max / (m_z_max + Crot2*zcum)), 1 / (1 + m_z_max / 2.0));
 		Adc = m_Ado * (1 + Macauley(DoubleDot2_2_Contr(fabric, n))) / hp / Cdz;
 		Cin = 2.0 * Macauley(DoubleDot2_2_Contr(fabric, n)) / sqrt(2.0) / m_z_max;
-		// D = fmin(Adc * pow((DoubleDot2_2_Contr(alpha - mAlpha_in, n) + Cin), 2), 1.5 * m_Ado) *
-		// 	DoubleDot2_2_Contr(alphaD - alpha, n) / (DoubleDot2_2_Contr(alphaD - alpha, n) + 0.16);
+		// C_D = 0.16 here, while Eqs. 51/81 and Table 2.1 print C_D = 0.1, and the FLAC2D v3.3 plugin's undrained
+		// contraction rate follows Eq. 51 with 0.10 (PM4Sand_v33_verification/07_flac_D_probe.md). In this code
+		// 0.16 still fits FLAC2D and the manual better: with the total-strain fabric rate the FLAC cyclic error is
+		// 0.018 with 0.16 against 0.048 with 0.10, and drained monotonic DSS fits worse with 0.10 (undrained
+		// monotonic DSS fits slightly better: 5.4 against 6.2 percent; 08_q26_fabric.md). The difference that 0.16
+		// compensates for is not identified (developer questions Q25, Q26).
 		D = fmin(Adc * pow((DoubleDot2_2_Contr(alpha_mAlpha_in, n) + Cin), 2), 1.5 * m_Ado) *
 			DoubleDot2_2_Contr(alphaD_alpha, n) / (DoubleDot2_2_Contr(alphaD_alpha, n) + 0.16);
 		// Apply a factor to D so it doesn't go very big when p is small
