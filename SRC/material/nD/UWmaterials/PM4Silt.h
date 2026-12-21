@@ -22,12 +22,12 @@
 // Computational Geomechanics Group
 // University of Washington
 // Date:      Sep 2018
-// Last Modified: May 2019
+// Last Modified: Nov 2026 (updated to Version 2.1)
 
 // Description: This file contains the implementation for the PM4Silt class.
-// PM4Silt(Version 1): A Silt Plasticity Model For Earthquake Engineering Applications
-// by R.W.Boulanger and K.Ziotopoulou
-// Jan 2018
+// PM4Silt (Version 2.1): A Silt Plasticity Model For Earthquake Engineering Applications
+// by R.W.Boulanger and K.Ziotopoulou, Report UCD/CGM-23/02, rev. 4, May 2024
+// (originally implemented from Version 1, Jan 2018)
 
 #ifndef PM4Silt_h
 #define PM4Silt_h
@@ -196,6 +196,11 @@ protected:
 	double mC_MB;      // constant to calculate Mb for dense of critical states
 	double mMd;
 	double mMcur;       // current stress ratio
+	double mCsrInit;    // numerator of C_SR at initialization (v2.1 Eq. 27 normalization)
+	// Su, z_max and c_e as given by the user (<= 0 / < 0 select the strength ratio option and the defaults).
+	// initialize(Vector) overwrites m_Su, m_z_max and m_ce; these keep the inputs so that FirstCall recomputes
+	// su,cs, z_max and c_e from the current stress (v2.1 Table 4.2, FirstCall).
+	double m_SuIn, m_zmaxIn, m_ceIn;
 	// committed copies of the state-dependent quantities that the trial integration overwrites
 	// (restored at the start of every trial so the result does not depend on earlier iterations)
 	Matrix mCe_n, mCep_n;
@@ -208,7 +213,7 @@ protected:
 	double	mTolF;			// max drift from yield surface
 	double	mTolR;			// tolerance for Newton iterations
 	char unsigned mIter;	// number of iterations
-	char unsigned mScheme;	// 1: Forward Euler Explicit, 2: Modified Euler Explicit
+	char unsigned mScheme;	// 1: Modified Euler, 2: Forward Euler, 3: Runge-Kutta 4, 4/5: Forward/Modified Euler with a maximum strain increment
 	char unsigned mTangType;// 0: Elastic Tangent, 1: Contiuum ElastoPlastic Tangent, 2: Consistent ElastoPlastic Tangent
 	double	m_Pmin;			// Minimum allowable mean effective stress
 	bool    m_pzpFlag;          // flag for updating pzp

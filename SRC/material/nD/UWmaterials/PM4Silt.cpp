@@ -22,12 +22,35 @@
 // Computational Geomechanics Group
 // University of Washington
 // Date:      Sep 2018
-// Last Modified: Feb 2021
+// Last Modified: Nov 2026
 
 // Description: This file contains the implementation for the PM4Silt class.
-// PM4Silt(Version 1): A Silt Plasticity Model For Earthquake Engineering Applications
+// PM4Silt (Version 2.1): A Silt Plasticity Model For Earthquake Engineering Applications
 // by R.W.Boulanger and K.Ziotopoulou
-// Jan 2018
+// Report No. UCD/CGM-23/02, Feb 2023, revised May 2024 (Version 1: Jan 2018)
+//
+// Nov 2026 update from Version 1 to Version 2.1 (verified against the FLAC2D PM4Silt v2 plugin,
+// see PM4Silt_v2_verification/):
+//  - C_SR normalized by its value at initialization and limited to <= 1 (Eq. 27, Table 2.1)
+//  - alpha_in at initialization limited to a stress ratio of 0.9 Mb; alpha_inP, alpha_in,max, alpha_in,min
+//    set to alpha_in (Sec. 2.5, Table 3.2 step 5)
+//  - stress ratio kept within the greater of the bounding and dilatancy surfaces at every commit
+//    (Table 3.1 steps 6.b.iii and 9)
+//  - Macaulay bracket on D_non-rot (Eq. 68) and C_rot1 = 1 for xi > 0 (Sec. 2.8)
+//  - C_D = 0.10 in the contraction dilatancy (Eq. 80, Table 2.1, Sec. 2.7 text; also the FLAC2D plugin value)
+//  - fabric grows with the half norm of the deviatoric strain increment in place of the plastic multiplier
+//    (Eq. 55), as in the FLAC2D plugin (06_Q11_fabric_CD.md); -DPM4SILT_FABRIC_PLASTIC restores Eq. 55
+//  - input limits nb,wet in [0.01, 1] and C_GC >= 1 (Table 4.2)
+//  - Mb for dense-of-critical states uses p/p_cs = exp(xi/lambda) (Eq. 15, Sec. 2.3): p_cs at the current void
+//    ratio, as in FLAC2D (drained dense states soften toward critical state), and on the CSL shifted by F_su (Eq. 89)
+// Nov 2026 fixes from an independent code review (PM4Silt_v2_verification/04_independent_review.md):
+//  - at most 24 optional arguments are read; FirstCall recomputes su,cs, z_max and c_e from the current sig'v
+//    when the strength ratio option or the defaults are used; FirstCall and revertToStart keep the stored
+//    initial stress offset; class tag set in the null constructor; Su_factor must be positive
+//  - Modified Euler keeps the fabric increment of a sub-step accepted at the minimum step size; the drift
+//    correction falls back to a projection onto the yield surface at constant p when it does not converge;
+//    the low-p reset keeps the sign of the shear stress; at most 10000 sub-increments per strain increment
+//  - getElasticStrain returns the elastic strain
 
 #include <PM4Silt.h>
 #include <MaterialResponse.h>
@@ -38,6 +61,24 @@
 #include <algorithm>
 #define fmax std::max
 #define fmin std::min
+#endif
+
+// C_D in the contraction dilatancy, D = min(Adc (...)^2, Ado) (alpha_d - alpha):n / ((alpha_d - alpha):n + C_D).
+// Version 2.1 prints 0.1 (Eq. 80, Table 2.1, Sec. 2.7 text). A state-fed comparison with the FLAC2D PM4Silt v2.1 plugin
+// (internal properties Dilat, alfa, z, ...) confirms the plugin uses 0.10 (PM4Silt_v2_verification/06_Q11_fabric_CD.md).
+#ifndef PM4SILT_CD
+#define PM4SILT_CD 0.10
+#endif
+
+// Rate of fabric growth, Eq. 55: dz = -c_z / (1 + <z_cum/(2 z_max) - 1>) <-dEps_v^p> (z_max n + z), written in the code
+// as <L> <-D>. The FLAC2D plugin instead uses the half norm of the deviatoric strain increment, sqrt(de:de/2), in
+// place of <L> (ratio 1.0000 over 18,859 samples of the plugin state; with <L> 0.74). The plugin form is used here
+// to match FLAC2D (06_Q11_fabric_CD.md, developer question Q26). Compile with -DPM4SILT_FABRIC_PLASTIC for <L>.
+// Fabric still changes only on loading (L >= 0) with D < 0 and (alpha_d - alpha):n < 0.
+#ifdef PM4SILT_FABRIC_PLASTIC
+#define PM4SILT_FABRATE(L, dE) Macauley(L)
+#else
+#define PM4SILT_FABRATE(L, dE) (sqrt(DoubleDot2_2_Contr(ToContraviant(dE), ToContraviant(dE)) / 2.0))
 #endif
 
 #define INT_ModifiedEuler 1
@@ -127,11 +168,45 @@ OPS_PM4SiltMaterial(void)
 	}
 
 	numData = numArgs - 6;
+	if (numData > 24) {
+		opserr << "WARNING nDMaterial PM4Silt " << tag << ": " << numData << " optional arguments given, at most 24 allowed" << endln;
+		return 0;
+	}
 	if (numData != 0)
 		if (OPS_GetDouble(&numData, oData) != 0) {
 			opserr << "WARNING invalid material data for nDMaterial PM4Silt material  with tag: " << tag << endln;
 			return 0;
 		}
+
+	// input limits of Table 4.2 (negative values select the defaults in initialize())
+	if (oData[8] >= 0.0 && (oData[8] < 0.01 || oData[8] > 1.0)) {
+		double nbw = fmin(1.0, fmax(0.01, oData[8]));
+		opserr << "WARNING nDMaterial PM4Silt " << tag << ": nb_wet = " << oData[8] << " is outside [0.01, 1.0]; using " << nbw << endln;
+		oData[8] = nbw;
+	}
+	if (oData[19] >= 0.0 && oData[19] < 1.0) {
+		opserr << "WARNING nDMaterial PM4Silt " << tag << ": CG_consol = " << oData[19] << " is less than 1.0; using 1.0" << endln;
+		oData[19] = 1.0;
+	}
+
+	// reject inputs that give a zero stiffness or a division by zero (negative optional inputs select defaults)
+	{
+		double Mc = 2.0 * sin(((oData[7] < 0.0) ? 32.0 : oData[7]) / 180.0 * 3.14159265359);
+		const char* err = 0;
+		if (dData[0] <= 0.0 && dData[1] <= 0.0) err = "Su or Su_rate must be positive";
+		else if (dData[2] <= 0.0) err = "G0 must be positive";
+		else if (dData[3] <= 0.0) err = "hpo must be positive";
+		else if (dData[4] < 0.0) err = "rho must not be negative";
+		else if (oData[1] <= 0.0) err = "p_atm must be positive";
+		else if (oData[6] == 0.0) err = "lambda must be positive (a negative value selects 0.06)";
+		else if (oData[7] == 0.0 || Mc >= 2.0 * sin(60.0 / 180.0 * 3.14159265359)) err = "phi_cv must be between 0 and 60 degrees";
+		else if (oData[9] == 0.0) err = "nb_dry must be positive (a negative value selects 0.5)";
+		else if (oData[13] == 0.0) err = "z_max must be positive (a negative value selects the default)";
+		if (err) {
+			opserr << "WARNING nDMaterial PM4Silt " << tag << ": " << err << endln;
+			return 0;
+		}
+	}
 
 	theMaterial = new PM4Silt(tag, ND_TAG_PM4Silt, dData[0], dData[1], dData[2], dData[3], dData[4], oData[0], oData[1], oData[2],
 		oData[3], oData[4], oData[5], oData[6], oData[7], oData[8], oData[9], oData[10], oData[11], oData[12], oData[13], oData[14],
@@ -210,6 +285,7 @@ PM4Silt::PM4Silt(int tag, int classTag, double Su, double Su_rate, double G0, do
 	m_Cgd = Cgd;
 	m_Ckaf = Ckaf;
 	m_m = m;
+	m_SuIn = Su; m_zmaxIn = z_max; m_ceIn = ce;
 	m_FirstCall = 0;
 	m_PostShake = 0;
 	m_CG_consol = CG_consol;
@@ -288,6 +364,7 @@ PM4Silt::PM4Silt(int tag, double Su, double Su_rate, double G0, double hpo, doub
 	m_Cgd = Cgd;
 	m_Ckaf = Ckaf;
 	m_m = m;
+	m_SuIn = Su; m_zmaxIn = z_max; m_ceIn = ce;
 	m_FirstCall = 0;
 	m_PostShake = 0;
 	m_CG_consol = CG_consol;
@@ -302,7 +379,7 @@ PM4Silt::PM4Silt(int tag, double Su, double Su_rate, double G0, double hpo, doub
 
 // null constructor
 PM4Silt::PM4Silt()
-	: NDMaterial(),
+	: NDMaterial(0, ND_TAG_PM4Silt),   // class tag needed when a received object is sent again (database, parallel)
 	mEpsilon(3),
 	mEpsilon_n(3),
 	mEpsilonE(3),
@@ -355,6 +432,7 @@ PM4Silt::PM4Silt()
 	m_Cgd = 3.0;
 	m_Ckaf = 4.0;
 	m_m = 0.01;
+	m_SuIn = 0.0; m_zmaxIn = -1.0; m_ceIn = -1.0;
 	m_FirstCall = 0;
 	m_PostShake = 0;
 	m_CG_consol = 2.0;
@@ -379,8 +457,9 @@ PM4Silt::getCopy(const char *type)
 	if (strcmp(type, "PlaneStrain2D") == 0 || strcmp(type, "PlaneStrain") == 0) {
 		PM4Silt *clone;
 		double phi_cv = asin(m_Mc / 2.0) * 180.0 / 3.14159265359;
-		clone = new PM4Silt(this->getTag(), m_Su, m_Su_rate, m_G0, m_hpo, massDen, m_Fsu, m_P_atm, m_nu, m_nG, m_h0,
-			m_e_init, m_lambda, phi_cv, m_nbwet, m_nbdry, m_nd, m_Ado, m_ru_max, m_z_max, m_cz, m_ce, m_Cgd, m_Ckaf, m_m,
+		// the user inputs of Su, z_max and c_e, not the values computed at initialization
+		clone = new PM4Silt(this->getTag(), m_SuIn, m_Su_rate, m_G0, m_hpo, massDen, m_Fsu, m_P_atm, m_nu, m_nG, m_h0,
+			m_e_init, m_lambda, phi_cv, m_nbwet, m_nbdry, m_nd, m_Ado, m_ru_max, m_zmaxIn, m_cz, m_ceIn, m_Cgd, m_Ckaf, m_m,
 			m_CG_consol, mScheme, mTangType, mTolF, mTolR);
 		return clone;
 	}
@@ -400,13 +479,14 @@ PM4Silt::commitState(void)
 	Vector n(3), R(3), dFabric(3);
 	this->GetElasticModuli(mSigma, mK, mG, mMcur, mzcum);
 
-	// Bounding surface correction for non K0 condition
-	if (mMcur > mMb && me2p && fabs(mSigma(1) - mSigma(0)) < 1e-5) {
-	// if (mMcur > mMb && me2p) {
+	// v2.1 Table 3.1 steps 6.b.iii and 9: keep the stress ratio within the greater of the bounding and
+	// dilatancy surfaces. (Version 1 code applied this to Mb only when sig_xx = sig_yy.)
+	double Mclip = fmax(mMb, mMd);
+	if (mMcur > Mclip && me2p) {
 		double p = 0.5 * GetTrace(mSigma);
-		Vector r = (mSigma - p * mI1) * (mMb / mMcur / p);
+		Vector r = (mSigma - p * mI1) * (Mclip / mMcur / p);
 		mSigma = p * mI1 + r * p;
-		mAlpha = r * (mMb - m_m) / mMb;
+		mAlpha = r * (Mclip - m_m) / Mclip;
 	}
 
 	mAlpha_in_n = mAlpha_in;
@@ -480,8 +560,12 @@ int PM4Silt::revertToStart(void)
 		// do nothing, keep state variables from last step
 	}
 	else {
-		// normal call for revertToStart (not initialStateAnalysis)
-		this->initialize(mSigma);
+		// normal call for revertToStart (not initialStateAnalysis): initialize from the committed stress plus the
+		// stored offset mSigma_b (initialize keeps this pair consistent, so repeated calls give the same state)
+		Vector sig(mSigma_n);
+		sig += mSigma_b;
+		this->initialize(sig);
+		mSigma = mSigma_n;
 	}
 
 	return 0;
@@ -575,7 +659,7 @@ PM4Silt::sendSelf(int commitTag, Channel &theChannel)
 {
 
 	int res = 0;
-	static Vector data(105);
+	static Vector data(107);
 
 	data(0) = this->getTag();
 
@@ -612,6 +696,8 @@ PM4Silt::sendSelf(int commitTag, Channel &theChannel)
 	data(30) = mScheme;
 	data(31) = mTangType;
 	data(32) = m_Pmin;
+	data(33) = m_SuIn;
+	data(34) = m_zmaxIn;
 	data(35) = m_pzpFlag;
 	data(36) = me2p;
 
@@ -648,6 +734,8 @@ PM4Silt::sendSelf(int commitTag, Channel &theChannel)
 	data(96) = mFabric(0);		data(99) = mFabric_n(0);	 data(102) = mFabric_in_n(0);
 	data(97) = mFabric(1);		data(100) = mFabric_n(1);	 data(103) = mFabric_in_n(1);
 	data(98) = mFabric(2);		data(101) = mFabric_n(2);	 data(104) = mFabric_in_n(2);
+	data(105) = mCsrInit;
+	data(106) = m_ceIn;
 
 	res = theChannel.sendVector(this->getDbTag(), commitTag, data);
 	if (res < 0) {
@@ -663,7 +751,7 @@ PM4Silt::recvSelf(int commitTag, Channel &theChannel,
 	FEM_ObjectBroker &theBroker)
 {
 	int res = 0;
-	static Vector data(105);
+	static Vector data(107);
 
 	res = theChannel.recvVector(this->getDbTag(), commitTag, data);
 	if (res < 0) {
@@ -705,6 +793,8 @@ PM4Silt::recvSelf(int commitTag, Channel &theChannel,
 	mScheme = data(30);
 	mTangType = data(31);
 	m_Pmin = data(32);
+	m_SuIn = data(33);
+	m_zmaxIn = data(34);
 	m_pzpFlag = data(35);
 	me2p = data(36);
 
@@ -741,6 +831,8 @@ PM4Silt::recvSelf(int commitTag, Channel &theChannel,
 	mFabric(0) = data(96);		  mFabric_n(0) = data(99);  	   mFabric_in_n(0) = data(102);
 	mFabric(1) = data(97);		  mFabric_n(1) = data(100); 	   mFabric_in_n(1) = data(103);
 	mFabric(2) = data(98);		  mFabric_n(2) = data(101); 	   mFabric_in_n(2) = data(104);
+	mCsrInit = data(105);
+	m_ceIn = data(106);
 	mCe = GetStiffness(mK, mG);
 	saveCommittedAux();
 
@@ -826,7 +918,10 @@ PM4Silt::updateParameter(int responseID, Information &info)
 	//called update first call
 	else if (responseID == 8) {
 		m_FirstCall = 0;
-		initialize(mSigma_n);
+		// initialize from the full committed stress: mSigma_b holds the part removed by an earlier adjustment
+		Vector sig(mSigma_n);
+		sig += mSigma_b;
+		initialize(sig);
 		opserr << this->getTag() << " initialize" << endln;
 	}
 	// called update voidRatio
@@ -844,7 +939,12 @@ PM4Silt::updateParameter(int responseID, Information &info)
 	}
 	// update undrained shear strength reduction factor Fsu
 	else if (responseID == 14) {
-		m_Fsu = info.theDouble;
+		// F_su enters log() in GetKsi; a value <= 0 would give NaN
+		if (info.theDouble > 0.0)
+			m_Fsu = info.theDouble;
+		else
+			opserr << "WARNING PM4Silt " << this->getTag() << ": Su_factor = " << info.theDouble
+				<< " must be positive; keeping " << m_Fsu << endln;
 	}
 	else {
 		return -1;
@@ -891,12 +991,23 @@ PM4Silt::initialize(Vector initStress)
 		mSigma_b.Zero();
 		mAlpha_n = GetDevPart(initStress) / p0;
 	}
-	if (m_Su <= 0.0) {
-		m_Su = m_Su_rate * initStress(1);
+	// vertical effective stress for Su / Su_rate; a zero or tensile value would give Su = 0 (p_cs = 0, NaN) or
+	// a division by zero, so it is floored at p_atm/200 (the same floor as p0 above)
+	double sv = initStress(1);
+	if (sv < m_P_atm / 200.0) {
+		opserr << "WARNING PM4Silt " << this->getTag() << ": vertical effective stress " << sv
+			<< " at initialization is below p_atm/200; using " << m_P_atm / 200.0 << " for Su and Su_rate" << endln;
+		sv = m_P_atm / 200.0;
+	}
+	// v2.1 Table 4.2 (FirstCall): with the strength ratio option, su,cs is recomputed from the current sig'v at every
+	// initialization. The test is on the user input m_SuIn; m_Su itself is overwritten here.
+	if (m_SuIn <= 0.0) {
+		m_Su = m_Su_rate * sv;
 	}
 	else {
 		// if both Su and Su_rate are given, only Su will be used
-		m_Su_rate = m_Su / initStress(1);
+		m_Su = m_SuIn;
+		m_Su_rate = m_Su / sv;
 	}
 	mpcs = 2 * m_Su / m_Mc;
 	if (m_ru_max < 0.0)
@@ -908,6 +1019,9 @@ PM4Silt::initialize(Vector initStress)
 	}
 	m_Pmin = fmax(m_Pmin, m_P_atm / 200.0);
 	// initialize zmax
+	// z_max and c_e defaults follow the current su,cs/sig'v (inputs < 0 select the defaults)
+	m_z_max = m_zmaxIn;
+	m_ce = m_ceIn;
 	if (m_z_max < 0) {
 		if (m_Su_rate <= 0.25)
 			m_z_max = 10.0;
@@ -924,8 +1038,8 @@ PM4Silt::initialize(Vector initStress)
 	double ksi = GetKsi(m_e_init, p0);
 	mMd = fmin(1.4142136, m_Mc * exp(m_nd * ksi / m_lambda));
 	if (ksi < 0) {
-		// dense of critical
-		mMb = m_Mc * pow((1 + mC_MB) / (p0 / mpcs + mC_MB), m_nbdry);
+		// dense of critical, p/p_cs = exp(xi/lambda) as in GetStateDependent (includes F_su)
+		mMb = m_Mc * pow((1 + mC_MB) / (exp(ksi / m_lambda) + mC_MB), m_nbdry);
 	}
 	else {
 		//loose of critical
@@ -943,20 +1057,32 @@ PM4Silt::initialize(Vector initStress)
 		mSigma_b = initStress - mSigma_n;
 		mAlpha_n = r * (Mcut - m_m) / Mcut;
 	}
+	// stress ratio after the step-4 adjustment
+	{
+		double pf = 0.5 * GetTrace(mSigma_n);
+		Mfin = (pf > small) ? sqrt(2.0) * GetNorm_Contr(GetDevPart(mSigma_n)) / pf : 0.0;
+	}
+	// v2.1 Eq. 27: C_SR is divided by its value at initialization (stress ratio after step 4, Mb of the
+	// initial state). The (M/Mb)^m_SR <= 1 cap of the numerator is kept so that C_SR stays positive.
+	mCsrInit = 1.0 - 0.5 * fmin(1.0, pow(Mfin / mMb, 4));
 	mzcum = 0.0;
 	GetElasticModuli(mSigma_n, mK, mG, mMcur, mzcum);
 	mCe = mCep = mCep_Consistent = GetStiffness(mK, mG);
 	mKp = 100 * mG;
 	mAlpha = mAlpha_n;
-	mAlpha_in_n = mAlpha_n;
-	mAlpha_in_p = mAlpha_n;
-	mAlpha_in_p_n.Zero();
-	mAlpha_in_true = mAlpha_n;
-	mAlpha_in_true_n = mAlpha_n;
-	mAlpha_in_max = mAlpha_n;
-	mAlpha_in_max_n = mAlpha_n;
-	mAlpha_in_min = mAlpha_n;
-	mAlpha_in_min_n = mAlpha_n;
+	// v2.1 Sec. 2.5 and Table 3.2 step 5: alpha_in = alpha_o, scaled so that its stress ratio is <= 0.9 Mb;
+	// alpha_inP = alpha_in,max = alpha_in,min = alpha_in (alpha_in,true too)
+	Vector ain(mAlpha_n);
+	if (Mfin > 0.9 * mMb) ain *= 0.9 * mMb / Mfin;
+	mAlpha_in_n = ain;
+	mAlpha_in_p = ain;
+	mAlpha_in_p_n = ain;
+	mAlpha_in_true = ain;
+	mAlpha_in_true_n = ain;
+	mAlpha_in_max = ain;
+	mAlpha_in_max_n = ain;
+	mAlpha_in_min = ain;
+	mAlpha_in_min_n = ain;
 	mFabric.Zero();
 	mFabric_in.Zero();
 	mFabric_in_n.Zero();
@@ -984,6 +1110,7 @@ PM4Silt::initialize()
 
 	mzcum = 0.0;
 	mzpeak = m_z_max / 100000.0;
+	mCsrInit = 1.0;
 	// state-dependent members that are otherwise only set by initialize(Vector) (FirstCall / revertToStart);
 	// give them defined values so nothing reads indeterminate memory before that
 	mMb = mMd = m_Mc;
@@ -1113,7 +1240,7 @@ PM4Silt::getStrain() {
 const Vector &
 PM4Silt::getElasticStrain() {
 	// mEpsilonE_r = -1.0 * mEpsilonE;   // -1.0 is for geotechnical sign convention
-	mEpsilonE_r = mEpsilon; mEpsilonE_r *= (-1.0);
+	mEpsilonE_r = mEpsilonE; mEpsilonE_r *= (-1.0);
 	return mEpsilonE_r;
 }
 // -------------------------------------------------------------------------------------------------------
@@ -1421,7 +1548,7 @@ void PM4Silt::ForwardEuler(const Vector& CurStress, const Vector& CurStrain, con
 				dFabric = n;
 				dFabric *= m_z_max;
 				dFabric += CurFabric;
-				dFabric *= (-1.0 * m_cz / (1 + Macauley(mzcum / 2.0 / m_z_max - 1.0)) * Macauley(NextL) * MacauleyIndex(-D));
+				dFabric *= (-1.0 * m_cz / (1 + Macauley(mzcum / 2.0 / m_z_max - 1.0)) * PM4SILT_FABRATE(NextL, dDevStrain) * MacauleyIndex(-D));
 			}
 			// update alpha
 			// dAlpha = two3 * NextL * h * b;
@@ -1476,7 +1603,8 @@ void PM4Silt::MaxStrainInc(const Vector& CurStress, const Vector& CurStrain, con
 			maxInc = StrainInc(ii);
 
 	if (fabs(maxInc) > maxStrainInc) {
-		int numSteps = (int)floor(fabs(maxInc) / maxStrainInc) + 1;
+		// at most 10000 sub-increments (a diverging Newton trial strain of 1.0 would otherwise give 1e5)
+		int numSteps = (int)fmin(floor(fabs(maxInc) / maxStrainInc) + 1.0, 10000.0);
 		// StrainInc = (NextStrain - CurStrain) / (double)numSteps;
 		StrainInc = NextStrain; StrainInc -= CurStrain; StrainInc /= (double)numSteps;
 
@@ -1602,7 +1730,7 @@ void PM4Silt::ModifiedEuler(const Vector& CurStress, const Vector& CurStrain, co
 					dFabric1 = n;
 					dFabric1 *= m_z_max;
 					dFabric1 += NextFabric;
-					dFabric1 *= (-1.0 * m_cz / (1 + Macauley(mzcum / 2.0 / m_z_max - 1.0)) * Macauley(NextL) * MacauleyIndex(-D));
+					dFabric1 *= (-1.0 * m_cz / (1 + Macauley(mzcum / 2.0 / m_z_max - 1.0)) * PM4SILT_FABRATE(NextL, dDevStrain) * MacauleyIndex(-D));
 				}
 				// dPStrain1 = NextL * ToCovariant(R1);
 				// dAlpha1 = two3 * NextL * h * b;
@@ -1683,7 +1811,7 @@ void PM4Silt::ModifiedEuler(const Vector& CurStress, const Vector& CurStrain, co
 					dFabric2 *= m_z_max;
 					dFabric2 += NextFabric;
 					dFabric2 += dFabric1;
-					dFabric2 *= (-1.0 * m_cz / (1 + Macauley(mzcum / 2.0 / m_z_max - 1.0)) * Macauley(NextL) * MacauleyIndex(-D));
+					dFabric2 *= (-1.0 * m_cz / (1 + Macauley(mzcum / 2.0 / m_z_max - 1.0)) * PM4SILT_FABRATE(NextL, dDevStrain) * MacauleyIndex(-D));
 				}
 				// dPStrain2 = NextL * mIIco * R2;
 				// dAlpha2 = two3 * NextL * h * b;
@@ -1714,7 +1842,8 @@ void PM4Silt::ModifiedEuler(const Vector& CurStress, const Vector& CurStrain, co
 		if (p < 0)
 		{
 			if (atMin) {
-				opserr << "Delta 2: p < 0";
+				if (debugFlag)
+					opserr << "Delta 2: p < 0" << endln;
 				NextElasticStrain = CurElasticStrain + (NextStrain - CurStrain);
 				NextStress = CurStress;
 				NextAlpha = CurAlpha;
@@ -1744,6 +1873,7 @@ void PM4Silt::ModifiedEuler(const Vector& CurStress, const Vector& CurStrain, co
 				NextElasticStrain -= tmp0;
 				NextStress = nStress;
 				NextAlpha = nAlpha;
+				NextFabric = nFabric;   // accepted at dT_min: take the fabric increment too (was missing)
 				Stress_Correction(NextStress, NextAlpha, alpha_in, alpha_in_p, CurFabric, NextVoidRatio);
 				//Stress_Correction(NextStress, NextAlpha, dAlpha, m_m, 0.5 * (R1 + R2), n, r);
 				T += dT;
@@ -1843,7 +1973,7 @@ void PM4Silt::RungeKutta4(const Vector& CurStress, const Vector& CurStrain, cons
 					(2.0 * mG * n + mK * D * mI1);
 				// update fabric
 				if (DoubleDot2_2_Contr(alphaD - CurAlpha, n) < 0.0) {
-					dFabric1 = -1.0 * m_cz / (1 + Macauley(mzcum / 2.0 / m_z_max - 1.0)) * Macauley(NextL)*MacauleyIndex(-D)*(m_z_max * n + CurFabric);
+					dFabric1 = -1.0 * m_cz / (1 + Macauley(mzcum / 2.0 / m_z_max - 1.0)) * PM4SILT_FABRATE(NextL, dDevStrain)*MacauleyIndex(-D)*(m_z_max * n + CurFabric);
 				}
 				dPStrain1 = NextL * mIIco * R1;
 				dAlpha1 = two3 * NextL * h * b;
@@ -1884,7 +2014,7 @@ void PM4Silt::RungeKutta4(const Vector& CurStress, const Vector& CurStrain, cons
 					(2.0 * mG * n + mK * D * mI1);
 				// update fabric
 				if (DoubleDot2_2_Contr(alphaD - CurAlpha, n) < 0.0) {
-					dFabric2 = -1.0 * m_cz / (1 + Macauley(mzcum / 2.0 / m_z_max - 1.0)) * Macauley(NextL)*MacauleyIndex(-D)*(m_z_max * n + CurFabric + 0.5 * dFabric1);
+					dFabric2 = -1.0 * m_cz / (1 + Macauley(mzcum / 2.0 / m_z_max - 1.0)) * PM4SILT_FABRATE(NextL, dDevStrain)*MacauleyIndex(-D)*(m_z_max * n + CurFabric + 0.5 * dFabric1);
 				}
 				dPStrain2 = NextL * mIIco * R2;
 				dAlpha2 = two3 * NextL * h * b;
@@ -1925,7 +2055,7 @@ void PM4Silt::RungeKutta4(const Vector& CurStress, const Vector& CurStrain, cons
 					(2.0 * mG * n + mK * D * mI1);
 				// update fabric
 				if (DoubleDot2_2_Contr(alphaD - CurAlpha, n) < 0.0) {
-					dFabric3 = -1.0 * m_cz / (1 + Macauley(mzcum / 2.0 / m_z_max - 1.0)) * Macauley(NextL)*MacauleyIndex(-D)*(m_z_max * n + CurFabric + 0.5 * dFabric2);
+					dFabric3 = -1.0 * m_cz / (1 + Macauley(mzcum / 2.0 / m_z_max - 1.0)) * PM4SILT_FABRATE(NextL, dDevStrain)*MacauleyIndex(-D)*(m_z_max * n + CurFabric + 0.5 * dFabric2);
 				}
 				dPStrain3 = NextL * mIIco * R3;
 				dAlpha3 = two3 * NextL * h * b;
@@ -1966,7 +2096,7 @@ void PM4Silt::RungeKutta4(const Vector& CurStress, const Vector& CurStrain, cons
 					(2.0 * mG * n + mK * D * mI1);
 				// update fabric
 				if (DoubleDot2_2_Contr(alphaD - CurAlpha, n) < 0.0) {
-					dFabric4 = -1.0 * m_cz / (1 + Macauley(mzcum / 2.0 / m_z_max - 1.0)) * Macauley(NextL)*MacauleyIndex(-D)*(m_z_max * n + CurFabric + dFabric3);
+					dFabric4 = -1.0 * m_cz / (1 + Macauley(mzcum / 2.0 / m_z_max - 1.0)) * PM4SILT_FABRATE(NextL, dDevStrain)*MacauleyIndex(-D)*(m_z_max * n + CurFabric + dFabric3);
 				}
 				dPStrain4 = NextL * mIIco * R4;
 				dAlpha4 = two3 * NextL * h * b;
@@ -2147,10 +2277,12 @@ PM4Silt::Stress_Correction(Vector& NextStress, Vector& NextAlpha, const Vector& 
 		}
 		else {
 			// stress state outside yield surface
+			// keep the sign of the current shear stress (the reset used positive shear for every state)
+			double sgn = (NextStress(2) < 0.0) ? -1.0 : 1.0;
 			NextStress = m_Pmin / 5.0 * mI1;
-			NextStress(2) = 0.8 * m_Mc * m_Pmin / 5.0;
+			NextStress(2) = sgn * 0.8 * m_Mc * m_Pmin / 5.0;
 			NextAlpha.Zero();
-			NextAlpha(2) = 0.8 * m_Mc;
+			NextAlpha(2) = sgn * 0.8 * m_Mc;
 			return;
 		}
 	}
@@ -2212,29 +2344,18 @@ PM4Silt::Stress_Correction(Vector& NextStress, Vector& NextAlpha, const Vector& 
 				opserr << "NextAlpha = " << NextAlpha;
 			}
 
-			Vector dSigma = NextStress - mSigma;
-			double alpha_up = 1.0;
-			double alpha_mid = 0.5;
-			double alpha_down = 0.0;
-			double fr_old = GetF(mSigma + alpha_mid * dSigma, NextAlpha);
-			for (int jj = 0; jj < maxIter; jj++) {
-				if (fr_old < 0.0) {
-					alpha_down = alpha_mid;
-					alpha_mid = 0.5 * (alpha_up + alpha_mid);
-				}
-				else {
-					alpha_up = alpha_mid;
-					alpha_mid = 0.5 * (alpha_down + alpha_mid);
-				}
-
-				// fr_old = GetF(mSigma + alpha_mid * dSigma, NextAlpha);
-				tmp0 = dSigma; tmp0 *= alpha_mid; tmp0 += mSigma;
-				fr_old = GetF(tmp0, NextAlpha);
-				if (fabs(fr_old) < mTolF) {
-					// NextStress = mSigma + alpha_mid * dSigma;
-					NextStress = dSigma; NextStress *= alpha_mid; NextStress += mSigma;
-					break;
-				}
+			// The iterations did not converge. Project the stress onto the yield surface at constant p and
+			// constant back-stress ratio: s = p alpha + (m/sqrt(2)) p n, n = (s - p alpha)/|s - p alpha|.
+			// (The former fallback bisected between mSigma and NextStress, but NextStress is mSigma here, so it
+			// never moved the stress.)
+			p = 0.5 * GetTrace(NextStress);
+			if (p > 0.0) {
+				n = GetNormalToYield(NextStress, NextAlpha);
+				NextStress = NextAlpha; NextStress *= p;
+				tmp0 = n; tmp0 *= (root12 * m_m * p);
+				NextStress += tmp0;
+				tmp0 = mI1; tmp0 *= p;
+				NextStress += tmp0;
 			}
 		}
 	}
@@ -2326,6 +2447,8 @@ PM4Silt::GetElasticModuli(const Vector& sigma, double &K, double &G, double &Mcu
 	// Mcur = 2 * sqrt(2) * GetNorm_Contr(GetDevPart(sigma)) / GetTrace(sigma);
 	Mcur = qn / pn;
 	double Csr = 1 - Csr0 * fmin(1.0, pow((Mcur / mMb), msr));
+	// v2.1 Eq. 27: normalized by the value at initialization and limited to <= 1
+	Csr = fmin(1.0, Csr / mCsrInit);
 	double temp = zcum / m_z_max;
 	if (me2p == 0)
 		G = m_G0 * m_P_atm;
@@ -2466,7 +2589,10 @@ PM4Silt::GetStateDependent(const Vector &stress, const Vector &alpha, const Vect
 	mMd = fmin(1.4142136, m_Mc * exp(m_nd * ksi / m_lambda));
 	if (ksi < 0) {
 		// dense of critical
-		mMb = m_Mc * pow((1 + mC_MB) / (p / mpcs + mC_MB), m_nbdry);
+		// Eq. 15 (Sec. 2.3) with p_cs at the current void ratio and on the CSL shifted by F_su (Eq. 89):
+		// p/p_cs = exp(xi/lambda). The code before Nov 2026 kept p_cs at its initial value, so drained dense states
+		// did not soften, and it ignored F_su here, so Mb jumped at xi = 0 when F_su < 1.
+		mMb = m_Mc * pow((1 + mC_MB) / (exp(ksi / m_lambda) + mC_MB), m_nbdry);
 	}
 	else {
 		//loose of critical
@@ -2517,6 +2643,8 @@ PM4Silt::GetStateDependent(const Vector &stress, const Vector &alpha, const Vect
 	minusFabric = fabric; minusFabric *= (-1.0);
 	double temp = Macauley(DoubleDot2_2_Contr(minusFabric, n)) * root12;
 	Crot1 = fmax((1.0 + 2 * temp / m_z_max * (1 - Czin1)), 1.0);
+	// Sec. 2.8: the dilatancy surface rotates only dense of critical (C_rot1 = 1 for xi > 0)
+	if (ksi > 0) Crot1 = 1.0;
 	Mdr = mMd / Crot1;
 	// Vector alphaDr = root12 * (Mdr - m_m) * n;
 	alphaDr_alpha = n; alphaDr_alpha *= root12 * (Mdr - m_m); alphaDr_alpha -= alpha;
@@ -2530,8 +2658,9 @@ PM4Silt::GetStateDependent(const Vector &stress, const Vector &alpha, const Vect
 		// make the base negative and the Ad denominator zero or negative, so use max(zpeak, |z|)
 		double zpk = fmax(zpeak, sqrt(DoubleDot2_2_Contr(fabric, fabric) / 2.0));
 		Ad = m_Ado * Czin2 / ((pow(zcum, 2) / m_z_max) * pow(fmax(0.0, 1.0 - temp / zpk), 3) * pow(m_ce, 2.0) * Cpzp * Czin1 + 1.0);
-		D = Ad * DoubleDot2_2_Contr(alphaD_alpha, n);
-		Drot = Ad * temp / m_z_max * DoubleDot2_2_Contr(alphaDr_alpha, n) / 3.0;
+		// Eq. 68: D_non-rot = A_d (-<-(alpha_d - alpha):n>) <= 0
+		D = fmin(Ad * DoubleDot2_2_Contr(alphaD_alpha, n), 0.0);
+		Drot =Ad * temp / m_z_max * DoubleDot2_2_Contr(alphaDr_alpha, n) / 3.0;
 		if (D > Drot) {
 			D = D + (Drot - D)*Macauley(mMb - Mcur) / (Macauley(mMb - Mcur) + 0.01);
 		}
@@ -2552,7 +2681,7 @@ PM4Silt::GetStateDependent(const Vector &stress, const Vector &alpha, const Vect
 		Adc = m_Ado * (1 + Macauley(DoubleDot2_2_Contr(fabric, n))) / (hp * Cdz * Cwet);
 		Cin = Macauley(DoubleDot2_2_Contr(fabric, n)) * sqrt(2.0) / m_z_max;
 		D = fmin(Adc * pow((DoubleDot2_2_Contr(alpha_mAlpha_in, n) + Cin), 2.0), m_Ado) *
-			DoubleDot2_2_Contr(alphaD_alpha, n) / (DoubleDot2_2_Contr(alphaD_alpha, n) + 0.10);
+			DoubleDot2_2_Contr(alphaD_alpha, n) / (DoubleDot2_2_Contr(alphaD_alpha, n) + PM4SILT_CD);
 		// Apply a factor to D so it doesn't go very big when p is small
 		if (p < m_Pmin * 2.0)
 		{
