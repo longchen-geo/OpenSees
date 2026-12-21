@@ -71,6 +71,7 @@ void* OPS_BeamFiberMaterial();
 void* OPS_BeamFiberMaterial2d();
 void* OPS_BeamFiberMaterial2dPS();
 void* OPS_PM4SandMaterial();
+void* OPS_PM4Sand3DMaterial();
 void* OPS_PM4SiltMaterial();
 void* OPS_LinearElasticGGmaxMaterial();
 void* OPS_UVCplanestress();
@@ -201,6 +202,7 @@ namespace {
 	nDMaterialsMap.insert(std::make_pair("BeamFiber2d", &OPS_BeamFiberMaterial2d));
 	nDMaterialsMap.insert(std::make_pair("BeamFiber2dPS", &OPS_BeamFiberMaterial2dPS));
 	nDMaterialsMap.insert(std::make_pair("PM4Sand", &OPS_PM4SandMaterial));
+	nDMaterialsMap.insert(std::make_pair("PM4Sand3D", &OPS_PM4Sand3DMaterial));
 	nDMaterialsMap.insert(std::make_pair("PM4Silt", &OPS_PM4SiltMaterial));
 	nDMaterialsMap.insert(std::make_pair("LinearElasticGGmax", &OPS_LinearElasticGGmaxMaterial));
 	nDMaterialsMap.insert(std::make_pair("UVCplanestress", &OPS_UVCplanestress));

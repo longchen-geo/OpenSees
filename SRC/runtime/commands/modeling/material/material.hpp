@@ -101,6 +101,7 @@ extern OPS_Routine OPS_InitialStateAnalysisWrapperMaterial;
 extern OPS_Routine OPS_ManzariDafaliasMaterial;
 extern OPS_Routine OPS_ManzariDafaliasMaterialRO;
 extern OPS_Routine OPS_PM4SandMaterial;
+extern OPS_Routine OPS_PM4Sand3DMaterial;
 extern OPS_Routine OPS_PM4SiltMaterial;
 extern OPS_Routine OPS_LinearElasticGGmaxMaterial;
 extern OPS_Routine OPS_CycLiqCPMaterial;
@@ -275,6 +276,7 @@ static std::unordered_map<std::string, OPS_Routine*> OldMaterialCommands = {
 //{"MaterialCMM",    OPS_MaterialCMM},
 
   {"PM4Sand",                       OPS_PM4SandMaterial},
+  {"PM4Sand3D",                     OPS_PM4Sand3DMaterial},
   {"J2CyclicBoundingSurface",       OPS_J2CyclicBoundingSurfaceMaterial},
   {"PM4Silt",                       OPS_PM4SiltMaterial},
   {"LinearElasticGGmax",            OPS_LinearElasticGGmaxMaterial},

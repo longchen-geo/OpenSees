@@ -16,6 +16,7 @@ OBJS       = BoundingCamClay.o \
 	     ManzariDafalias3DRO.o\
 	     ManzariDafaliasPlaneStrainRO.o\
 	     PM4Sand.o\
+	     PM4Sand3D.o\
 	     PM4Silt.o\
 	     J2CyclicBoundingSurface.o\
 	     J2CyclicBoundingSurface3D.o\
