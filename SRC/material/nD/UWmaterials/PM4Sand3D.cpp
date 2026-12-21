@@ -143,6 +143,25 @@ OPS_PM4Sand3DMaterial(void)
 			return 0;
 		}
 
+	// reject inputs that give a zero stiffness or a division by zero (negative optional inputs select defaults)
+	{
+		double emax = (oData[2] < 0.0) ? 0.8 : oData[2];
+		double emin = (oData[3] < 0.0) ? 0.5 : oData[3];
+		const char* err = 0;
+		if (dData[0] <= 0.0) err = "Dr must be positive";
+		else if (dData[1] <= 0.0) err = "G0 must be positive";
+		else if (dData[2] <= 0.0) err = "hpo must be positive";
+		else if (dData[3] < 0.0) err = "rho must not be negative";
+		else if (emax <= emin) err = "emax must be larger than emin";
+		else if (oData[7] == 0.0) err = "z_max must be positive (a negative value selects the default)";
+		else if (oData[10] == 0.0 || oData[10] >= 90.0) err = "phi_cv must be between 0 and 90 degrees";
+		else if (oData[11] >= 0.5) err = "nu must be less than 0.5";
+		if (err) {
+			opserr << "WARNING nDMaterial PM4Sand3D " << tag << ": " << err << endln;
+			return 0;
+		}
+	}
+
 	theMaterial = new PM4Sand3D(tag, dData[0], dData[1], dData[2], dData[3], oData[0], oData[1], oData[2],
 		oData[3], oData[4], oData[5], oData[6], oData[7], oData[8], oData[9], oData[10], oData[11], oData[12],
 		oData[13], oData[14], oData[15], oData[16], oData[17], oData[18], oData[19], oData[20], oData[21],
@@ -786,11 +805,17 @@ PM4Sand3D::initialize(Vector initStress)
 	GetSurfaces(ksi, mLodeG, mMb, mMd);
 
 	if (m_Ado_in < 0) {
-		if (ksi < 0.0 && fabs(mMb - mMd) > small) {
+		// Eq. 56 is derived for triaxial (compression) loading, so it uses Mb and Md at g = 1 together with
+		// Mc. Using the initial Lode angle here made Ado negative for Ko > 1 (initial state on the
+		// extension side, Mb < Mc), which turned contraction into dilation. For Ko <= 1, g = 1 initially,
+		// so this is unchanged.
+		double MbTC, MdTC;
+		GetSurfaces(ksi, 1.0, MbTC, MdTC);
+		if (ksi < 0.0 && fabs(MbTC - MdTC) > small) {
 			// dense of critical (Eq. 56)
-			double sinb = fmin(3.0 * mMb / (6.0 + mMb), 1.0);
+			double sinb = fmin(3.0 * MbTC / (6.0 + MbTC), 1.0);
 			double sinc = fmin(3.0 * m_Mc / (6.0 + m_Mc), 1.0);
-			m_Ado = 3.125 * (asin(sinb) - asin(sinc)) / (mMb - mMd);
+			m_Ado = 3.125 * (asin(sinb) - asin(sinc)) / (MbTC - MdTC);
 		}
 		else {
 			// loose of critical (Table 3.3)
