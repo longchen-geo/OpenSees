@@ -33,6 +33,8 @@
 //   stress-like (contravariant) tensors store tensor components,
 //   strain-like (covariant) tensors store engineering shear strains.
 // Sign convention inside the class: compression positive.
+//
+// STATUS: UNDER DEVELOPMENT (see PM4Sand3D.cpp). Results may change.
 
 #ifndef PM4Sand3D_h
 #define PM4Sand3D_h

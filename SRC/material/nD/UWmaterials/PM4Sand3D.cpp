@@ -29,6 +29,11 @@
 //
 // Equation numbers in the comments refer to the PM4Sand3D Version 1 manual
 // (Report No. UCD/CGM-26/01).
+//
+// STATUS: UNDER DEVELOPMENT. Verification against the manual and FLAC3D is not complete.
+// Known differences: undrained cyclic triaxial loading reaches liquefaction in fewer cycles
+// than FLAC3D, and z_cum follows the FLAC3D form (sum of |d|z||) instead of Eq. 65 as printed.
+// Open questions are being raised with the model developers; results may change.
 
 #include <PM4Sand3D.h>
 #include <MaterialResponse.h>
@@ -74,7 +79,7 @@ OPS_PM4Sand3DMaterial(void)
 {
 	if (numPM4Sand3DMaterials == 0) {
 		numPM4Sand3DMaterials++;
-		opserr << "PM4Sand3D nDmaterial - Written: L.Chen, Haley & Aldrich\n";
+		opserr << "PM4Sand3D nDmaterial - Written: L.Chen, Haley & Aldrich (under development, results may change)\n";
 	}
 
 	NDMaterial *theMaterial = 0;
@@ -142,6 +147,25 @@ OPS_PM4Sand3DMaterial(void)
 			opserr << "WARNING invalid material data for nDMaterial PM4Sand3D material with tag: " << tag << endln;
 			return 0;
 		}
+
+	// reject inputs that give a zero stiffness or a division by zero (negative optional inputs select defaults)
+	{
+		double emax = (oData[2] < 0.0) ? 0.8 : oData[2];
+		double emin = (oData[3] < 0.0) ? 0.5 : oData[3];
+		const char* err = 0;
+		if (dData[0] <= 0.0) err = "Dr must be positive";
+		else if (dData[1] <= 0.0) err = "G0 must be positive";
+		else if (dData[2] <= 0.0) err = "hpo must be positive";
+		else if (dData[3] < 0.0) err = "rho must not be negative";
+		else if (emax <= emin) err = "emax must be larger than emin";
+		else if (oData[7] == 0.0) err = "z_max must be positive (a negative value selects the default)";
+		else if (oData[10] == 0.0 || oData[10] >= 90.0) err = "phi_cv must be between 0 and 90 degrees";
+		else if (oData[11] >= 0.5) err = "nu must be less than 0.5";
+		if (err) {
+			opserr << "WARNING nDMaterial PM4Sand3D " << tag << ": " << err << endln;
+			return 0;
+		}
+	}
 
 	theMaterial = new PM4Sand3D(tag, dData[0], dData[1], dData[2], dData[3], oData[0], oData[1], oData[2],
 		oData[3], oData[4], oData[5], oData[6], oData[7], oData[8], oData[9], oData[10], oData[11], oData[12],
@@ -786,11 +810,17 @@ PM4Sand3D::initialize(Vector initStress)
 	GetSurfaces(ksi, mLodeG, mMb, mMd);
 
 	if (m_Ado_in < 0) {
-		if (ksi < 0.0 && fabs(mMb - mMd) > small) {
+		// Eq. 56 is derived for triaxial (compression) loading, so it uses Mb and Md at g = 1 together with
+		// Mc. Using the initial Lode angle here made Ado negative for Ko > 1 (initial state on the
+		// extension side, Mb < Mc), which turned contraction into dilation. For Ko <= 1, g = 1 initially,
+		// so this is unchanged.
+		double MbTC, MdTC;
+		GetSurfaces(ksi, 1.0, MbTC, MdTC);
+		if (ksi < 0.0 && fabs(MbTC - MdTC) > small) {
 			// dense of critical (Eq. 56)
-			double sinb = fmin(3.0 * mMb / (6.0 + mMb), 1.0);
+			double sinb = fmin(3.0 * MbTC / (6.0 + MbTC), 1.0);
 			double sinc = fmin(3.0 * m_Mc / (6.0 + m_Mc), 1.0);
-			m_Ado = 3.125 * (asin(sinb) - asin(sinc)) / (mMb - mMd);
+			m_Ado = 3.125 * (asin(sinb) - asin(sinc)) / (MbTC - MdTC);
 		}
 		else {
 			// loose of critical (Table 3.3)
@@ -1034,31 +1064,9 @@ void PM4Sand3D::integrate()
 
 	// loading reversal check (Eq. 26)
 	tmp1 = mAlpha; tmp1 -= mAlpha_in_true;
-	static double cR0 = -1.0;   // PM4_AINR (see below): the check ignores the offset it creates
-	if (cR0 < 0.0) { const char* e = getenv("PM4_AINR"); cR0 = e ? atof(e) : 0.0; }
-	if ((DoubleDot2_2_Contr(tmp1, n_tr) < -1.01 * cR0 * root23 * m_m) && me2p) {
-		// DIAGNOSTIC (temporary): env PM4_AINC = c shifts the alpha used for alpha_in back
-		// along (r - alpha) by c, to emulate FLAC3D's alpha_in lag at reversals.
-		static double cLag = -1.0;
-		if (cLag < 0.0) { const char* e = getenv("PM4_AINC"); cLag = e ? atof(e) : 0.0; }
-		Vector aRev(mAlpha);
-		// DIAGNOSTIC (temporary): env PM4_AINR = c sets alpha_in = alpha + c root23 m n_tr, i.e. c times
-		// the yield surface radius along the new loading direction (FLAC3D's lag, step-size independent).
-		static double cR = -1.0;
-		if (cR < 0.0) { const char* e = getenv("PM4_AINR"); cR = e ? atof(e) : 0.0; }
-		if (cR > 0.0)
-			aRev.addVector(1.0, n_tr, cR * root23 * m_m);
-		if (cLag > 0.0) {
-			double pr = one3 * GetTrace(mSigma_n);
-			if (pr > m_Pmin) {
-				for (int ii = 0; ii < 6; ii++) {
-					double rii = (ii < 3) ? (mSigma_n(ii) - pr) / pr : mSigma_n(ii) / pr;
-					aRev(ii) = mAlpha(ii) - cLag * (rii - mAlpha(ii));
-				}
-			}
-		}
+	if ((DoubleDot2_2_Contr(tmp1, n_tr) < 0.0) && me2p) {
 		mAlpha_in_p = mAlpha_in;
-		mAlpha_in_true = aRev;
+		mAlpha_in_true = mAlpha;
 		mFabric_in = mFabric;
 		// update pzp at reversals: only when |z| p exceeds its previous peak and p > pzp (the
 		// first reversal always sets it). In undrained loading pzp stays near the consolidation
@@ -1075,10 +1083,10 @@ void PM4Sand3D::integrate()
 		for (int ii = 0; ii < 6; ii++) {
 			if (mAlpha_in(ii) > 0.0)
 				// minimum positive value
-				mAlpha_in_min(ii) = fmin(mAlpha_in_min(ii), aRev(ii));
+				mAlpha_in_min(ii) = fmin(mAlpha_in_min(ii), mAlpha(ii));
 			else
 				// maximum negative value
-				mAlpha_in_max(ii) = fmax(mAlpha_in_max(ii), aRev(ii));
+				mAlpha_in_max(ii) = fmax(mAlpha_in_max(ii), mAlpha(ii));
 		}
 		// apparent initial back-stress ratio (Fig. 2.11). A component loaded away from zero
 		// follows the min/max history; a component loaded toward zero takes the current
@@ -1112,7 +1120,7 @@ void PM4Sand3D::integrate()
 					mAlpha_in(ii) = fmin(0.0, mAlpha_in_max(ii));
 			}
 			else
-				mAlpha_in(ii) = aRev(ii);
+				mAlpha_in(ii) = mAlpha(ii);
 		}
 	}
 
@@ -1126,21 +1134,6 @@ void PM4Sand3D::integrate()
 		explicit_integrator(mSigma_n, mEpsilon_n, mEpsilonE_n, mAlpha_n, mFabric_n, mAlpha_in,
 			mAlpha_in_p, mEpsilon, mEpsilonE, mSigma, mAlpha, mFabric, mDGamma, mVoidRatio, mG,
 			mK, mCe, mCep, mCep_Consistent);
-	}
-	// DIAGNOSTIC (temporary): env PM4_NANCHK reports trials that end with a non-finite stress
-	static int nanChk = -1, nanCount = 0;
-	if (nanChk < 0) nanChk = getenv("PM4_NANCHK") ? 1 : 0;
-	if (nanChk && nanCount < 20) {
-		bool bad = false;
-		for (int i = 0; i < 6; i++) if (!(fabs(mSigma(i)) < 1e30)) bad = true;
-		if (bad) {
-			nanCount++;
-			Vector de(mEpsilon); de -= mEpsilon_n;
-			opserr << "PM4Sand3D NaN #" << nanCount << " tag " << this->getTag() << " scheme " << (int)mScheme
-				<< "\n  dEps   " << de << "  sig_n  " << mSigma_n << "  alpha_n " << mAlpha_n
-				<< "  alphaIn " << mAlpha_in << "  fabric_n " << mFabric_n << "  G " << mG << " K " << mK
-				<< " zcum " << mzcum << " zpeak " << mzpeak << " pzp " << mpzp << " Mb " << mMb << " Md " << mMd << endln;
-		}
 	}
 }
 
@@ -1224,23 +1217,6 @@ void PM4Sand3D::explicit_integrator(const Vector& CurStress, const Vector& CurSt
 		NextFabric = CurFabric;
 		NextL = 0;
 		aCep_Consistent = aCep = aC;
-		// DIAGNOSTIC (temporary): env PM4_DRAG = 1 emulates FLAC3D, where the yield surface is dragged
-		// with the stress point when the stress moves inside it (alpha = r - root23 m (r - alpha)/|r - alpha|).
-		static int drag = -1;
-		if (drag < 0) { const char* e = getenv("PM4_DRAG"); drag = e ? atoi(e) : 0; }
-		if (drag > 0 && f < -mTolF) {
-			double p = one3 * GetTrace(NextStress);
-			if (p > m_Pmin) {
-				Vector d(6);
-				for (int i = 0; i < 6; i++)
-					d(i) = ((i < 3) ? (NextStress(i) - p) / p : NextStress(i) / p) - CurAlpha(i);
-				double dn = GetNorm_Contr(d);
-				if (dn > small) {
-					for (int i = 0; i < 6; i++)
-						NextAlpha(i) = CurAlpha(i) + d(i) * (1.0 - root23 * m_m / dn);
-				}
-			}
-		}
 		return;
 	}
 	else if (fn < -mTolF) {
@@ -1343,10 +1319,7 @@ void PM4Sand3D::PlasticIncrement(const Vector& stress, const Vector& alpha, cons
 	tmp = alphaD; tmp -= alpha;
 	if (DoubleDot2_2_Contr(tmp, n) < 0.0) {
 		dFabric = n; dFabric *= m_z_max; dFabric += fabric;
-		// DIAGNOSTIC (temporary): env PM4_ZDEN = c replaces the Eq. 64 denominator by 1 + zcum/c
-		static double zDen = -1.0;
-		if (zDen < 0.0) { const char* e = getenv("PM4_ZDEN"); zDen = e ? atof(e) : 0.0; }
-		double den = (zDen > 0.0) ? 1.0 + mzcum / zDen : 1.0 + Macauley(mzcum / (2.0 * root2 * m_z_max) - 1.0);
+		double den = 1.0 + Macauley(mzcum / (2.0 * root2 * m_z_max) - 1.0);
 		dFabric *= (-1.0 * m_cz / den * L * MacauleyIndex(-D));
 	}
 
